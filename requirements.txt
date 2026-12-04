@@ -1,0 +1,8 @@
+# Runtime dependencies used by ULTRON
+pydantic==2.14.4
+pydantic-settings==2.16.3
+loguru==0.8.0
+httpx==0.29.0
+
+# Development dependencies
+pytest==9.2.0
