@@ -1,71 +1,240 @@
-"""Execution Engine (Phase 1 mock)
-
-This module provides a *simulated* execution engine that works with the
-permission model defined in ``core.permissions``.  It only handles **privileged**
-actions.  Internal actions (e.g. ``PROCESS_INPUT``) are considered non‑executable
-and are safely rejected.  Unknown or unsupported actions are also rejected.
-
-No real shell commands, file operations, or external side‑effects are performed.
-"""
+"""Controlled Execution Engine enforcing tiered permissions, bound confirmations, and audit logging."""
 
 from __future__ import annotations
 
-from typing import Any, Dict
+import concurrent.futures
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, Optional
 
+from core.logger import logger
 from core.permissions import Action, PermissionEngine
+
+ActionHandler = Callable[..., Any]
+
+
+class ExecutionTimeoutError(TimeoutError):
+    """Raised when an action handler exceeds its configured timeout."""
 
 
 class ExecutionEngine:
-    """Mock execution engine respecting the permission model.
+    """Execute registered privileged actions subject to :class:`PermissionEngine`.
 
-    Parameters
-    ----------
-    permission_engine: PermissionEngine | None, optional
-        The permission engine to use.  If *None* a new ``PermissionEngine``
-        instance is created.  This allows tests to inject a custom engine.
+    Internal actions are rejected. Controlled and sensitive actions require an
+    active grant (``ONE_TIME``, ``TEMPORARY``, or ``PERMANENT``). ``SENSITIVE``
+    actions always require a single-use bound ``confirmation_token`` issued by
+    :class:`PermissionEngine`; bare ``confirmed=True`` booleans are not trusted.
     """
 
-    def __init__(self, permission_engine: PermissionEngine | None = None) -> None:
+    def __init__(
+        self,
+        permission_engine: Optional[PermissionEngine] = None,
+        *,
+        default_timeout: float = 10.0,
+    ) -> None:
         self._perm = permission_engine or PermissionEngine()
+        self._default_timeout = float(default_timeout)
+        self._handlers: Dict[Action, ActionHandler] = {}
 
     @property
     def permission_engine(self) -> PermissionEngine:
-        """Expose the underlying :class:`PermissionEngine` for granting/revoking.
-        """
+        """Expose the underlying :class:`PermissionEngine` for granting/revoking."""
         return self._perm
 
-    def _is_privileged(self, action: Action) -> bool:
-        """Return ``True`` if *action* is a privileged operation.
+    @property
+    def registered_actions(self) -> tuple[Action, ...]:
+        """Return all actions with registered concrete handlers."""
+        return tuple(self._handlers.keys())
 
-        Internal actions are defined in ``PermissionEngine._internal_allowed``.
-        """
-        # The PermissionEngine class defines the set of internal actions.
+    def register_handler(self, action: Action, handler: ActionHandler) -> None:
+        """Register a concrete execution handler for *action*."""
+        if not isinstance(action, Action):
+            raise TypeError("action must be an Action enum member.")
+        if action in self._perm._internal_allowed:  # type: ignore[attr-defined]
+            raise ValueError(f"Internal action {action.name} cannot have an execution handler.")
+        self._handlers[action] = handler
+
+    def _is_privileged(self, action: Action) -> bool:
+        """Return ``True`` if *action* is externally executable."""
         return action not in self._perm._internal_allowed  # type: ignore[attr-defined]
 
-    def execute(self, action: Any, **_: Any) -> Dict[str, Any]:
-        """Simulate execution of *action*.
+    def execute(
+        self,
+        action: Any,
+        *,
+        target: Optional[str] = None,
+        confirmation_token: Optional[str] = None,
+        request_id: Optional[str] = None,
+        confirmed: bool = False,
+        timeout: Optional[float] = None,
+        **params: Any,
+    ) -> Dict[str, Any]:
+        """Execute *action* if authorized and return a structured result payload."""
+        # Ignore bare confirmed=True booleans; SENSITIVE actions require a bound confirmation_token.
+        _ = confirmed
+        action_id = (
+            request_id.strip()
+            if isinstance(request_id, str) and request_id.strip()
+            else uuid.uuid4().hex[:12]
+        )
+        timestamp = datetime.now(timezone.utc).isoformat()
 
-        - If *action* is not an ``Action`` enum member → ``status`` ``"unsupported"``.
-        - If *action* is an internal action → ``status`` ``"rejected"``.
-        - For privileged actions the permission engine decides: allowed → ``"success"``,
-          otherwise ``"denied"``.
+        authorized, auth_status, reason, grant_type = self._perm.authorize_execution(
+            action,
+            target=target,
+            confirmation_token=confirmation_token,
+            request_id=action_id,
+        )
 
-        No kwargs are echoed back; the result contains only the minimal fields.
-        """
-        # Validate that we received a proper Action enum.
-        if not isinstance(action, Action):
-            return {"status": "unsupported", "action": str(action)}
+        if not authorized:
+            action_label = action.name if isinstance(action, Action) else str(action)
+            return {
+                "action_id": action_id,
+                "action": action_label,
+                "action_name": action_label,
+                "target": target,
+                "status": auth_status,
+                "grant_type": grant_type.value if grant_type is not None else None,
+                "timestamp": timestamp,
+                "result": None,
+                "error": reason,
+                "verified": False,
+            }
 
-        # Internal actions are not executable tasks.
-        if not self._is_privileged(action):
-            return {"status": "rejected", "action": action.name}
+        handler = self._handlers.get(action)
+        if handler is None:
+            self._perm.record_execution_outcome(
+                action,
+                target=target,
+                grant_type=grant_type,
+                outcome="success",
+                reason="Simulated execution succeeded.",
+            )
+            return {
+                "action_id": action_id,
+                "action": action.name,
+                "action_name": action.name,
+                "target": target,
+                "status": "success",
+                "grant_type": grant_type.value if grant_type is not None else None,
+                "timestamp": timestamp,
+                "output": "simulated",
+                "result": {"output": "simulated"},
+                "error": None,
+                "verified": True,
+            }
 
-        # Privileged actions – consult permission engine.
-        if self._perm.is_allowed(action):
-            return {"status": "success", "action": action.name, "output": "simulated"}
-        else:
-            return {"status": "denied", "action": action.name}
+        effective_timeout = self._default_timeout if timeout is None else float(timeout)
+        if effective_timeout <= 0:
+            self._perm.record_execution_outcome(
+                action,
+                target=target,
+                grant_type=grant_type,
+                outcome="failed",
+                reason="Timeout must be positive.",
+            )
+            return {
+                "action_id": action_id,
+                "action": action.name,
+                "action_name": action.name,
+                "target": target,
+                "status": "failed",
+                "grant_type": grant_type.value if grant_type is not None else None,
+                "timestamp": timestamp,
+                "result": None,
+                "error": "Timeout must be positive.",
+                "verified": False,
+            }
 
-    # Convenience wrapper for typical usage.
+        # Only pass confirmed=True downstream AFTER PermissionEngine verified & consumed the bound token.
+        handler_confirmed = self._perm.requires_confirmation(action)
+        try:
+            outcome = self._invoke_with_timeout(
+                handler,
+                effective_timeout,
+                target=target,
+                confirmed=handler_confirmed,
+                **params,
+            )
+        except ExecutionTimeoutError:
+            self._perm.record_execution_outcome(
+                action,
+                target=target,
+                grant_type=grant_type,
+                outcome="timeout",
+                reason=f"Timed out after {effective_timeout:.1f}s.",
+            )
+            return {
+                "action_id": action_id,
+                "action": action.name,
+                "action_name": action.name,
+                "target": target,
+                "status": "timeout",
+                "grant_type": grant_type.value if grant_type is not None else None,
+                "timestamp": timestamp,
+                "result": None,
+                "error": f"Action {action.name} timed out after {effective_timeout:.1f}s.",
+                "verified": False,
+            }
+        except Exception as exc:
+            logger.error("Action {} failed: {}", action.name, type(exc).__name__)
+            error_msg = str(exc) or f"Action {action.name} failed."
+            self._perm.record_execution_outcome(
+                action,
+                target=target,
+                grant_type=grant_type,
+                outcome="failed",
+                reason=type(exc).__name__,
+            )
+            return {
+                "action_id": action_id,
+                "action": action.name,
+                "action_name": action.name,
+                "target": target,
+                "status": "failed",
+                "grant_type": grant_type.value if grant_type is not None else None,
+                "timestamp": timestamp,
+                "result": None,
+                "error": error_msg,
+                "verified": False,
+            }
+
+        verified = True
+        result_payload = outcome
+        if isinstance(outcome, dict) and "verified" in outcome:
+            verified = bool(outcome["verified"])
+        final_status = "success" if verified else "failed"
+        self._perm.record_execution_outcome(
+            action,
+            target=target,
+            grant_type=grant_type,
+            outcome=final_status,
+            reason="Completed." if verified else "Post-action verification failed.",
+        )
+        return {
+            "action_id": action_id,
+            "action": action.name,
+            "action_name": action.name,
+            "target": target,
+            "status": final_status,
+            "grant_type": grant_type.value if grant_type is not None else None,
+            "timestamp": timestamp,
+            "result": result_payload,
+            "error": None if verified else "Post-action verification failed.",
+            "verified": verified,
+        }
+
+    @staticmethod
+    def _invoke_with_timeout(handler: ActionHandler, timeout_seconds: float, **kwargs: Any) -> Any:
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(handler, **kwargs)
+        try:
+            return future.result(timeout=timeout_seconds)
+        except concurrent.futures.TimeoutError as exc:
+            future.cancel()
+            raise ExecutionTimeoutError("Action exceeded timeout.") from exc
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
     def run(self, action: Any, **kwargs: Any) -> Dict[str, Any]:
         return self.execute(action, **kwargs)

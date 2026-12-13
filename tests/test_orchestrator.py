@@ -8,6 +8,13 @@ from config.settings import Settings
 from core.orchestrator import Orchestrator
 from core.permissions import Action
 from core.task_manager import TaskStatus
+from memory.database import MemoryStoreError
+from memory.memory_manager import MemoryManager
+
+
+@pytest.fixture(autouse=True)
+def _isolated_memory_db(tmp_path, monkeypatch):
+    monkeypatch.setenv("ULTRON_DB_PATH", str(tmp_path / "orchestrator_test.db"))
 
 
 class FakeLLM:
@@ -305,3 +312,48 @@ def test_unexpected_error_hides_internals():
     assert "httpx" not in result["error"]
     assert "127.0.0.1" not in result["error"]
     assert "traceback" not in result
+
+
+def test_orchestrator_includes_relevant_memories_in_prompt_only(tmp_path):
+    llm = FakeLLM(response="You prefer Neovim.")
+    mem = MemoryManager(db_path=tmp_path / "orch_mem.db")
+    try:
+        mem.add_memory("User prefers Neovim for coding", category="preference", importance=0.9)
+        mem.add_memory("Favorite snack is almonds", category="fact", importance=0.3)
+
+        orchestrator = Orchestrator(llm_manager=llm, memory_manager=mem)
+        outcome = orchestrator.process_input("What coding editor do I prefer?")
+
+        assert outcome["status"] == TaskStatus.COMPLETED.value
+        assert outcome["result"]["response"] == "You prefer Neovim."
+        sent_prompt = llm.prompts[-1]
+        assert "Relevant persistent memories:" in sent_prompt
+        assert "User prefers Neovim for coding" in sent_prompt
+        assert "Favorite snack is almonds" not in sent_prompt
+        assert "User: What coding editor do I prefer?" in sent_prompt
+
+        # Assistant replies must NOT be auto-saved into persistent memory.
+        assert len(mem.list_memories()) == 2
+        # Resetting short-term conversation context must preserve persistent memory.
+        orchestrator.reset_context()
+        assert orchestrator.context_manager.get_recent_messages() == []
+        assert len(mem.list_memories()) == 2
+    finally:
+        mem.close()
+
+
+def test_orchestrator_survives_memory_retrieval_failure():
+    class FailingMemoryManager:
+        def retrieve_relevant_memories(self, query, limit=5):
+            raise MemoryStoreError("disk offline")
+
+        def close(self):
+            pass
+
+    llm = FakeLLM(response="Still working")
+    orchestrator = Orchestrator(llm_manager=llm, memory_manager=FailingMemoryManager())
+    outcome = orchestrator.process_input("Hello ULTRON")
+
+    assert outcome["status"] == TaskStatus.COMPLETED.value
+    assert outcome["result"]["response"] == "Still working"
+    assert llm.prompts == ["User: Hello ULTRON"]

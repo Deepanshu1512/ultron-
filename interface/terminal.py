@@ -6,26 +6,106 @@ permissions, and model calls stay in the orchestrator.
 
 from __future__ import annotations
 
+import uuid
 from typing import Callable, List, Optional
 
 from brain.llm_manager import LLMError, LLMManager
 from config.settings import Settings
 from core.logger import configure_logger
 from core.orchestrator import Orchestrator
+from core.permissions import (
+    Action,
+    GrantType,
+    PermissionManagementError,
+    PermissionTier,
+    PermissionValidationError,
+)
+from memory.database import MemoryStoreError, MemoryValidationError
+from memory.memory_manager import MemoryManager
+from voice.conversation import VoiceConversationManager
 
 Reader = Callable[[str], str]
 Writer = Callable[[str], None]
 
 HELP_TEXT = """\
 Commands:
-  /help    Show available commands
-  /reset   Clear the current conversation
-  /status  Show connection and model status
-  /exit    Shut down ULTRON
+  /help         Show available commands
+  /memory       Manage persistent memories
+  /voice        Voice interaction controls
+  /screen       Inspect active window and capture screen
+  /apps         Inspect, launch, and close applications
+  /system       Display host system status
+  /computer     Display computer automation and permission status
+  /permissions  Manage and audit ULTRON permissions
+  /reset        Clear the current conversation
+  /status       Show connection and model status
+  /exit         Shut down ULTRON
+"""
+
+MEMORY_HELP_TEXT = """\
+Memory commands:
+  /memory                 Show memory commands
+  /memory list            Display saved memories
+  /memory search <query>  Search saved memories
+  /memory add <text>      Save a persistent memory
+  /memory delete <id>     Delete a specific memory
+  /memory clear           Clear all persistent memories
+"""
+
+VOICE_HELP_TEXT = """\
+Voice commands:
+  /voice              Show voice controls
+  /voice start        Start voice interaction
+  /voice stop         Stop voice interaction and speech
+  /voice status       Display current voice state
+  /voice listen       Capture one spoken turn
+  /voice mute         Mute microphone
+  /voice unmute       Unmute microphone
+  /voice stop-speech  Stop current speech output
+"""
+
+SCREEN_HELP_TEXT = """\
+Screen commands:
+  /screen                 Show screen commands
+  /screen capture         Capture primary display screenshot
+  /screen capture active  Capture active window screenshot
+  /screen active          Show active window title and application
+"""
+
+APPS_HELP_TEXT = """\
+Application commands:
+  /apps                      Show application commands
+  /apps list                 List running user applications
+  /apps open <application>   Launch an installed application (requires permission)
+  /apps close <application>  Gracefully close an application (requires permission + confirmation)
+"""
+
+SYSTEM_HELP_TEXT = """\
+System commands:
+  /system status  Show host OS, CPU, memory, and disk metrics
+"""
+
+COMPUTER_HELP_TEXT = """\
+Computer commands:
+  /computer status  Show workspace roots, registered actions, and permissions
+"""
+
+PERMISSIONS_HELP_TEXT = """\
+Permission commands:
+  /permissions                               Show permission commands
+  /permissions list                          Show active permissions (tier, type, expiry)
+  /permissions grant <ACTION> <mode> [args]  Grant one-time, temporary, or permanent permission
+  /permissions revoke <ACTION>               Revoke a specific permission
+  /permissions revoke-temporary              Revoke all temporary and one-time grants
+  /permissions revoke-all                    Revoke all user-granted permissions
+  /permissions audit [limit]                 Show recent permission audit events
 """
 
 _UNUSABLE_RESPONSE = "The language model returned an unusable response. Please try again."
 _GENERIC_ERROR = "I couldn't complete that request. Please try again."
+_MEMORY_OPERATION_ERROR = "Memory operation failed. Please try again."
+_MEMORY_PERMISSION_ERROR = "Memory access is not permitted."
+_VOICE_OPERATION_ERROR = "Voice operation failed. Please try again."
 
 
 class TerminalSession:
@@ -36,11 +116,13 @@ class TerminalSession:
         orchestrator: Orchestrator,
         *,
         settings: Optional[Settings] = None,
+        voice_manager: Optional[VoiceConversationManager] = None,
         reader: Optional[Reader] = None,
         writer: Optional[Writer] = None,
     ) -> None:
         self.orchestrator = orchestrator
         self.settings = settings
+        self.voice_manager = voice_manager
         self._reader = reader or input
         self._writer = writer or print
         self._closed = False
@@ -73,6 +155,9 @@ class TerminalSession:
             return False
         text = raw.strip()
         if not text:
+            if self.voice_manager is not None and self.voice_manager.status().active:
+                self._run_voice_turn()
+                return False
             self.write("Enter a message, or type /help.")
             return False
         if text.startswith("/"):
@@ -96,8 +181,580 @@ class TerminalSession:
             for line in self.status_lines():
                 self.write(line)
             return False
+        if command == "/memory" or command.startswith("/memory "):
+            self.handle_memory_command(text)
+            return False
+        if command == "/voice" or command.startswith("/voice "):
+            self.handle_voice_command(text)
+            return False
+        if command == "/screen" or command.startswith("/screen "):
+            self.handle_screen_command(text)
+            return False
+        if command == "/apps" or command.startswith("/apps "):
+            self.handle_apps_command(text)
+            return False
+        if command == "/system" or command.startswith("/system "):
+            self.handle_system_command(text)
+            return False
+        if command == "/computer" or command.startswith("/computer "):
+            self.handle_computer_command(text)
+            return False
+        if command == "/permissions" or command.startswith("/permissions "):
+            self.handle_permissions_command(text)
+            return False
         self.write("Unknown command. Type /help for available commands.")
         return False
+
+    def handle_screen_command(self, text: str) -> None:
+        """Handle explicit screen inspection and capture commands."""
+        parts = text.split(None, 2)
+        if len(parts) == 1:
+            self.write(SCREEN_HELP_TEXT.rstrip())
+            return
+
+        sub = parts[1].lower()
+        arg = parts[2].strip().lower() if len(parts) > 2 else ""
+        if sub == "active" and not arg:
+            outcome = self._execute_computer_action(Action.READ_ACTIVE_WINDOW, target="active_window")
+            if outcome.get("status") != "success":
+                self.write(outcome.get("error") or "Unable to inspect active window.")
+                return
+            info = outcome.get("result") or {}
+            self.write(f"Active window: {info.get('title') or '(untitled)'}")
+            self.write(f"Application: {info.get('process_name', 'unknown')} (PID {info.get('pid', 'n/a')})")
+            self.write(f"Bounds: {info.get('width', 0)}x{info.get('height', 0)}")
+            self.write(f"Action ID: {outcome.get('action_id')}")
+            return
+
+        if sub == "capture" and arg in {"", "primary", "active"}:
+            scope = "active_window" if arg == "active" else "primary_display"
+            outcome = self._execute_computer_action(Action.CAPTURE_SCREEN, target=scope, scope=scope)
+            if outcome.get("status") != "success":
+                self.write(outcome.get("error") or "Unable to capture screenshot.")
+                return
+            shot = outcome.get("result") or {}
+            self.write(
+                f"Captured {shot.get('scope', scope)}: {shot.get('width')}x{shot.get('height')} "
+                f"{shot.get('format', 'PNG')} ({shot.get('byte_length', 0)} bytes)"
+            )
+            self.write(f"Timestamp: {shot.get('captured_at')}")
+            self.write(f"Action ID: {outcome.get('action_id')}")
+            return
+
+        self.write("Invalid /screen command.")
+        self.write(SCREEN_HELP_TEXT.rstrip())
+
+    def handle_apps_command(self, text: str) -> None:
+        """Handle application listing and permission-checked launching."""
+        parts = text.split(None, 2)
+        if len(parts) == 1:
+            self.write(APPS_HELP_TEXT.rstrip())
+            return
+
+        sub = parts[1].lower()
+        arg = parts[2].strip() if len(parts) > 2 else ""
+        if sub == "list" and not arg:
+            outcome = self._execute_computer_action(
+                Action.READ_SYSTEM_INFO,
+                target="running_apps",
+                operation="list_apps",
+            )
+            if outcome.get("status") != "success":
+                self.write(outcome.get("error") or "Unable to list running applications.")
+                return
+            apps = (outcome.get("result") or {}).get("applications") or []
+            if not apps:
+                self.write("No user applications found.")
+                return
+            for app in apps:
+                self.write(f"{app.get('name')} (PID {app.get('pid')})")
+            return
+
+        if sub == "open":
+            if not arg:
+                self.write("Usage: /apps open <application>")
+                return
+            outcome = self._execute_computer_action(Action.LAUNCH_APPLICATION, target=arg)
+            if outcome.get("status") != "success":
+                self.write(outcome.get("error") or f"Unable to open '{arg}'.")
+                return
+            res = outcome.get("result") or {}
+            self.write(f"Launched {res.get('target', arg)} (PID {res.get('pid')}).")
+            self.write(f"Action ID: {outcome.get('action_id')}")
+            return
+
+        if sub == "close":
+            if not arg:
+                self.write("Usage: /apps close <application>")
+                return
+            req_id = uuid.uuid4().hex[:12]
+            outcome = self._execute_computer_action(
+                Action.CLOSE_APPLICATION,
+                target=arg,
+                request_id=req_id,
+            )
+            if outcome.get("status") == "confirmation_required":
+                if not self._confirm(
+                    f"Confirm graceful close of '{arg}' (unsaved work may exist)? (yes/no): "
+                ):
+                    self.write("Application close cancelled.")
+                    return
+                perm_eng = self._permission_engine()
+                if perm_eng is None:
+                    self.write("Permission engine unavailable.")
+                    return
+                token = perm_eng.create_confirmation(
+                    Action.CLOSE_APPLICATION,
+                    target=arg,
+                    request_id=req_id,
+                )
+                outcome = self._execute_computer_action(
+                    Action.CLOSE_APPLICATION,
+                    target=arg,
+                    confirmation_token=token,
+                    request_id=req_id,
+                )
+            if outcome.get("status") != "success":
+                self.write(outcome.get("error") or f"Unable to close '{arg}'.")
+                return
+            res = outcome.get("result") or {}
+            self.write(f"Closed {res.get('target', arg)} (PIDs: {res.get('closed_pids', [])}).")
+            self.write(f"Action ID: {outcome.get('action_id')}")
+            return
+
+        self.write("Invalid /apps command.")
+        self.write(APPS_HELP_TEXT.rstrip())
+
+    def handle_system_command(self, text: str) -> None:
+        """Handle host system monitoring commands."""
+        parts = text.split()
+        if len(parts) == 2 and parts[1].lower() == "status":
+            outcome = self._execute_computer_action(Action.READ_SYSTEM_INFO, target="host", operation="status")
+            if outcome.get("status") != "success":
+                self.write(outcome.get("error") or "Unable to read system status.")
+                return
+            info = outcome.get("result") or {}
+            self.write(f"OS: {info.get('os_name')} (Python {info.get('python_version')})")
+            self.write(f"CPU: {info.get('cpu_percent')}%")
+            self.write(
+                f"Memory: {info.get('memory_used_mb')} MB / {info.get('memory_total_mb')} MB ({info.get('memory_percent')}%)"
+            )
+            self.write(f"Disk free: {info.get('disk_free_gb')} GB / {info.get('disk_total_gb')} GB")
+            self.write(f"Action ID: {outcome.get('action_id')}")
+            return
+
+        self.write(SYSTEM_HELP_TEXT.rstrip())
+
+    def handle_computer_command(self, text: str) -> None:
+        """Display computer automation capabilities and permission tiers."""
+        parts = text.split()
+        if len(parts) != 2 or parts[1].lower() != "status":
+            self.write(COMPUTER_HELP_TEXT.rstrip())
+            return
+
+        engine = getattr(self.orchestrator, "execution_engine", None)
+        perms = getattr(engine, "permission_engine", None)
+        computer = getattr(self.orchestrator, "computer", None)
+        if perms is not None and hasattr(perms, "list_permission_details"):
+            details = perms.list_permission_details()
+            defaults = [d.action.name for d in details if d.is_default]
+            user_grants = [
+                f"{d.action.name}[{d.tier.value}:{d.grant_type.value}"
+                + (f",target={d.target}" if d.target else "")
+                + (f",exp={d.expires_at}" if d.expires_at else "")
+                + "]"
+                for d in details
+                if not d.is_default
+            ]
+            self.write(f"SAFE (default): {', '.join(defaults) or 'none'}")
+            self.write(f"User-granted permissions: {', '.join(user_grants) or 'none'}")
+        elif perms is not None and hasattr(perms, "list_permissions"):
+            summary = perms.list_permissions()
+            self.write(f"SAFE permissions: {', '.join(summary.get('SAFE', [])) or 'none'}")
+            self.write(f"CONTROLLED permissions: {', '.join(summary.get('CONTROLLED', [])) or 'none'}")
+            self.write(f"SENSITIVE permissions: {', '.join(summary.get('SENSITIVE', [])) or 'none'}")
+        if computer is not None:
+            roots = ", ".join(str(p) for p in computer.file_manager.allowed_roots)
+            self.write(f"Approved workspace roots: {roots}")
+        if engine is not None and hasattr(engine, "registered_actions"):
+            registered = ", ".join(sorted(act.name for act in engine.registered_actions))
+            self.write(f"Registered actions: {registered or 'none'}")
+
+    def handle_permissions_command(self, text: str) -> None:
+        """Handle ``/permissions`` inspection, grants, revocations, and audit logs."""
+        parts = text.split()
+        if len(parts) == 1:
+            self.write(PERMISSIONS_HELP_TEXT.rstrip())
+            return
+
+        perms = self._permission_engine()
+        if perms is None:
+            self.write("Permission engine is unavailable.")
+            return
+
+        sub = parts[1].lower()
+        if sub == "list" and len(parts) == 2:
+            details = perms.list_permission_details()
+            if not details:
+                self.write("No active permissions.")
+                return
+            self.write("Default SAFE permissions:")
+            default_items = [item for item in details if item.is_default]
+            if not default_items:
+                self.write("  none")
+            for item in default_items:
+                self.write(f"  - {item.action.name} | tier={item.tier.value} | type={item.grant_type.value}")
+            self.write("User-granted permissions:")
+            user_items = [item for item in details if not item.is_default]
+            if not user_items:
+                self.write("  none")
+            for item in user_items:
+                target_info = f" | target={item.target}" if item.target else ""
+                expiry_info = f" | expires={item.expires_at}" if item.expires_at else " | expires=never"
+                self.write(
+                    f"  - {item.action.name} | tier={item.tier.value} | type={item.grant_type.value}"
+                    f"{target_info}{expiry_info}"
+                )
+            return
+
+        if sub == "grant":
+            self._handle_permissions_grant(perms, parts[2:])
+            return
+
+        if sub == "revoke":
+            if len(parts) < 3:
+                self.write("Usage: /permissions revoke <ACTION> [target]")
+                return
+            action = self._parse_action(parts[2])
+            if action is None:
+                self.write(f"Unknown action '{parts[2]}'.")
+                return
+            target = " ".join(parts[3:]).strip() if len(parts) > 3 else None
+            if perms.revoke(action, target=target):
+                self.write(f"Revoked permission for {action.name}.")
+            else:
+                self.write(f"No active permission to revoke for {action.name}.")
+            return
+
+        if sub == "revoke-temporary" and len(parts) == 2:
+            count = perms.revoke_temporary()
+            self.write(f"Revoked {count} temporary/one-time permission(s).")
+            return
+
+        if sub == "revoke-all" and len(parts) == 2:
+            if not self._confirm(
+                "Revoke all user-granted permissions? Default SAFE permissions remain active. (yes/no): "
+            ):
+                self.write("Revoke-all cancelled.")
+                return
+            count = perms.revoke_all_user_grants()
+            self.write(f"Revoked {count} user-granted permission(s). Default SAFE permissions preserved.")
+            return
+
+        if sub == "audit":
+            limit = 20
+            if len(parts) == 3:
+                try:
+                    limit = int(parts[2])
+                    if limit <= 0:
+                        raise ValueError
+                except ValueError:
+                    self.write("Usage: /permissions audit [positive_limit]")
+                    return
+            elif len(parts) > 3:
+                self.write("Usage: /permissions audit [limit]")
+                return
+            events = perms.get_audit_log(limit=limit)
+            if not events:
+                self.write("No permission audit events recorded.")
+                return
+            for ev in events:
+                target_str = f" target={ev['target']}" if ev.get("target") else ""
+                grant_str = f" ({ev['grant_type']})" if ev.get("grant_type") else ""
+                self.write(
+                    f"[{ev['timestamp']}] {ev['event_type']} {ev['action']} "
+                    f"[{ev['tier']}]{grant_str}{target_str} -> {ev['outcome']}: {ev['reason']}"
+                )
+            return
+
+        self.write(PERMISSIONS_HELP_TEXT.rstrip())
+
+    def _handle_permissions_grant(self, perms: object, args: List[str]) -> None:
+        if len(args) < 2:
+            self.write(
+                "Usage: /permissions grant <ACTION> <one-time|temporary|permanent> [seconds_or_target] [target]"
+            )
+            return
+        action = self._parse_action(args[0])
+        if action is None:
+            self.write(f"Unknown action '{args[0]}'.")
+            return
+        mode_raw = args[1].lower()
+        mode_map = {
+            "one-time": GrantType.ONE_TIME,
+            "one_time": GrantType.ONE_TIME,
+            "temporary": GrantType.TEMPORARY,
+            "permanent": GrantType.PERMANENT,
+        }
+        grant_type = mode_map.get(mode_raw)
+        if grant_type is None:
+            self.write("Grant mode must be one-time, temporary, or permanent.")
+            return
+
+        duration: Optional[float] = None
+        target: Optional[str] = None
+        extra = args[2:]
+        if grant_type == GrantType.TEMPORARY and extra:
+            try:
+                duration = float(extra[0])
+                extra = extra[1:]
+            except ValueError:
+                pass
+        if extra:
+            target = " ".join(extra).strip() or None
+
+        try:
+            if grant_type == GrantType.PERMANENT:
+                if perms.tier_for(action) == PermissionTier.SENSITIVE:
+                    self.write("Permanent grants are not allowed for SENSITIVE actions.")
+                    return
+                if not self._confirm(
+                    f"Confirm PERMANENT grant for {action.name}"
+                    + (f" (target={target})" if target else "")
+                    + " across restarts? (yes/no): "
+                ):
+                    self.write("Permanent grant cancelled.")
+                    return
+                grant_obj = perms.grant(
+                    action,
+                    grant_type=GrantType.PERMANENT,
+                    target=target,
+                    confirmed=True,
+                )
+            else:
+                grant_obj = perms.grant(
+                    action,
+                    grant_type=grant_type,
+                    duration_seconds=duration,
+                    target=target,
+                )
+        except PermissionValidationError as exc:
+            self.write(str(exc))
+            if grant_type == GrantType.ONE_TIME and target is None:
+                usage = f"Usage: /permissions grant {action.name} one-time <target>"
+                if action == Action.LAUNCH_APPLICATION:
+                    usage += " (example: /permissions grant LAUNCH_APPLICATION one-time Notepad)"
+                self.write(usage)
+            return
+        except PermissionManagementError as exc:
+            self.write(str(exc))
+            return
+
+        exp_note = f", expires={grant_obj.expires_at}" if grant_obj.expires_at else ""
+        tgt_note = f", target={grant_obj.target}" if grant_obj.target else ""
+        self.write(
+            f"Granted {grant_obj.action.name} ({grant_obj.grant_type.value}{tgt_note}{exp_note})."
+        )
+
+    def _permission_engine(self) -> Optional[object]:
+        engine = getattr(self.orchestrator, "execution_engine", None)
+        return getattr(engine, "permission_engine", None)
+
+    @staticmethod
+    def _parse_action(name: str) -> Optional[Action]:
+        try:
+            return Action[name.strip().upper()]
+        except KeyError:
+            return None
+
+    def _execute_computer_action(
+        self,
+        action: Action,
+        *,
+        target: Optional[str] = None,
+        confirmed: bool = False,
+        **params: object,
+    ) -> dict:
+        executor = getattr(self.orchestrator, "execute_action", None)
+        if callable(executor):
+            return executor(action, target=target, confirmed=confirmed, **params)
+        engine = getattr(self.orchestrator, "execution_engine", None)
+        if engine is not None:
+            return engine.execute(action, target=target, confirmed=confirmed, **params)
+        return {"status": "failed", "error": "Computer automation is unavailable."}
+
+    def handle_voice_command(self, text: str) -> None:
+        """Handle ``/voice`` controls without background mic capture."""
+        parts = text.split(None, 2)
+        if len(parts) == 1:
+            self.write(VOICE_HELP_TEXT.rstrip())
+            return
+
+        subcommand = parts[1].lower()
+        voice = self._get_or_create_voice_manager()
+        try:
+            if subcommand == "start":
+                voice.start_listening()
+                self.write(
+                    "Voice interaction started. Press Enter or type /voice listen to speak, /voice stop to stop."
+                )
+                return
+            if subcommand == "stop":
+                voice.stop_listening()
+                self.write("Voice interaction stopped.")
+                return
+            if subcommand == "status":
+                for line in self._voice_status_lines(voice):
+                    self.write(line)
+                return
+            if subcommand == "listen":
+                self._run_voice_turn()
+                return
+            if subcommand == "mute":
+                voice.mute()
+                self.write("Microphone muted.")
+                return
+            if subcommand == "unmute":
+                voice.unmute()
+                self.write("Microphone unmuted.")
+                return
+            if subcommand in {"stop-speech", "hush"}:
+                voice.stop_speaking()
+                self.write("Speech stopped.")
+                return
+            self.write("Unknown voice command. Type /voice for available controls.")
+        except Exception:
+            self.write(_VOICE_OPERATION_ERROR)
+
+    def _run_voice_turn(self) -> None:
+        voice = self._get_or_create_voice_manager()
+        result = voice.process_voice_turn()
+        if result.status == "silence":
+            self.write("No speech detected.")
+            return
+        if result.status in {"permission_error", "recognition_error", "muted"}:
+            self.write(f"Voice: {result.error}")
+            return
+        if result.transcript:
+            self.write(f"You (voice): {result.transcript}")
+        if result.status == "error":
+            self.write(f"ULTRON: {result.error}")
+        else:
+            self.write(f"ULTRON: {result.response}")
+        if result.tts_error:
+            self.write(f"Voice output unavailable: {result.tts_error}")
+
+    def _get_or_create_voice_manager(self) -> VoiceConversationManager:
+        if self.voice_manager is None:
+            self.voice_manager = VoiceConversationManager(self.orchestrator)
+        return self.voice_manager
+
+    @staticmethod
+    def _voice_status_lines(voice: VoiceConversationManager) -> List[str]:
+        state = voice.status()
+        lines = [
+            f"Voice active: {'yes' if state.active else 'no'}",
+            f"Listening: {'yes' if state.listening else 'no'}",
+            f"Speaking: {'yes' if state.speaking else 'no'}",
+            f"Muted: {'yes' if state.muted else 'no'}",
+            f"Language: {state.language or 'auto'}",
+        ]
+        if state.last_error:
+            lines.append(f"Last error: {state.last_error}")
+        return lines
+
+    def handle_memory_command(self, text: str) -> None:
+        """Handle ``/memory`` subcommands safely without exposing SQL internals."""
+        parts = text.split(None, 2)
+        if len(parts) == 1:
+            self.write(MEMORY_HELP_TEXT.rstrip())
+            return
+
+        subcommand = parts[1].lower()
+        argument = parts[2].strip() if len(parts) > 2 else ""
+        memory_mgr = getattr(self.orchestrator, "memory_manager", None)
+        if memory_mgr is None:
+            self.write(_MEMORY_OPERATION_ERROR)
+            return
+
+        try:
+            if subcommand == "list":
+                if not self._memory_allowed(Action.READ_MEMORY):
+                    self.write(_MEMORY_PERMISSION_ERROR)
+                    return
+                records = memory_mgr.list_memories(category=argument or None)
+                if not records:
+                    self.write("No saved memories.")
+                    return
+                for record in records:
+                    self.write(self._format_memory(record))
+                return
+
+            if subcommand == "search":
+                if not argument:
+                    self.write("Usage: /memory search <query>")
+                    return
+                if not self._memory_allowed(Action.READ_MEMORY):
+                    self.write(_MEMORY_PERMISSION_ERROR)
+                    return
+                records = memory_mgr.search_memories(argument)
+                if not records:
+                    self.write("No matching memories found.")
+                    return
+                for record in records:
+                    self.write(self._format_memory(record))
+                return
+
+            if subcommand == "add":
+                if not argument:
+                    self.write("Usage: /memory add <text>")
+                    return
+                if not self._memory_allowed(Action.WRITE_MEMORY):
+                    self.write(_MEMORY_PERMISSION_ERROR)
+                    return
+                record = memory_mgr.add_memory(argument)
+                self.write(f"Saved memory [{record.id}].")
+                return
+
+            if subcommand == "delete":
+                if not argument:
+                    self.write("Usage: /memory delete <id>")
+                    return
+                if not self._memory_allowed(Action.READ_MEMORY) or not self._memory_allowed(
+                    Action.WRITE_MEMORY
+                ):
+                    self.write(_MEMORY_PERMISSION_ERROR)
+                    return
+                record = memory_mgr.retrieve_memory(argument)
+                if record is None:
+                    self.write(f"Memory '{argument}' not found.")
+                    return
+                if not self._confirm(f"Delete memory [{record.id}]? (yes/no): "):
+                    self.write("Memory deletion cancelled.")
+                    return
+                if memory_mgr.delete_memory(record.id):
+                    self.write(f"Deleted memory [{record.id}].")
+                else:
+                    self.write(f"Memory '{record.id}' not found.")
+                return
+
+            if subcommand == "clear":
+                if not self._memory_allowed(Action.WRITE_MEMORY):
+                    self.write(_MEMORY_PERMISSION_ERROR)
+                    return
+                if not self._confirm("Clear all persistent memories? (yes/no): "):
+                    self.write("Memory clear cancelled.")
+                    return
+                cleared = memory_mgr.clear_memory()
+                noun = "memory" if cleared == 1 else "memories"
+                self.write(f"Cleared {cleared} persistent {noun}.")
+                return
+
+            self.write("Unknown memory command. Type /memory for available commands.")
+        except MemoryValidationError as exc:
+            self.write(str(exc))
+        except (MemoryStoreError, Exception):
+            self.write(_MEMORY_OPERATION_ERROR)
 
     def handle_message(self, text: str) -> None:
         try:
@@ -148,37 +805,78 @@ class TerminalSession:
     def write(self, text: str) -> None:
         self._writer(text)
 
+    def _confirm(self, prompt: str) -> bool:
+        try:
+            reply = self._reader(prompt)
+        except (KeyboardInterrupt, EOFError):
+            return False
+        if not isinstance(reply, str):
+            return False
+        return reply.strip().lower() in {"y", "yes"}
+
+    def _memory_allowed(self, action: Action) -> bool:
+        engine = getattr(self.orchestrator, "execution_engine", None)
+        permissions = getattr(engine, "permission_engine", None)
+        if permissions is None:
+            return True
+        return bool(permissions.is_allowed(action))
+
+    @staticmethod
+    def _format_memory(record: object) -> str:
+        memory_id = getattr(record, "id", "")
+        category = getattr(record, "category", "general")
+        content = getattr(record, "content", "")
+        return f"[{memory_id}] ({category}) {content}"
+
     def close(self) -> None:
-        """Close the language-model client once."""
+        """Close owned clients, voice resources, and memory storage once."""
         if self._closed:
             return
         self._closed = True
+        close_voice = getattr(self.voice_manager, "close", None)
+        if callable(close_voice):
+            close_voice()
         llm = getattr(self.orchestrator, "llm_manager", None)
-        close = getattr(llm, "close", None)
-        if callable(close):
-            close()
+        close_llm = getattr(llm, "close", None)
+        if callable(close_llm):
+            close_llm()
+        memory_mgr = getattr(self.orchestrator, "memory_manager", None)
+        close_memory = getattr(memory_mgr, "close", None)
+        if callable(close_memory):
+            close_memory()
+        perms = self._permission_engine()
+        close_perms = getattr(perms, "close", None)
+        if callable(close_perms):
+            close_perms()
 
 
 def build_application(
     settings: Optional[Settings] = None,
     llm_manager: Optional[LLMManager] = None,
     orchestrator: Optional[Orchestrator] = None,
+    memory_manager: Optional[MemoryManager] = None,
+    voice_manager: Optional[VoiceConversationManager] = None,
     reader: Optional[Reader] = None,
     writer: Optional[Writer] = None,
 ) -> TerminalSession:
-    """Create one settings object, logger, model client, and orchestrator.
+    """Create one settings object, logger, memory manager, model client, and orchestrator.
 
-    Injected objects are reused. The orchestrator does not build a second
-    language-model client when ``llm_manager`` is provided.
+    Injected objects are reused so duplicate clients or database handles are not created.
     """
     active_settings = settings or Settings()
     configure_logger(active_settings)
     if orchestrator is None:
         manager = llm_manager or LLMManager(config=Orchestrator._llm_config(active_settings))
-        orchestrator = Orchestrator(settings=active_settings, llm_manager=manager)
+        mem_manager = memory_manager or MemoryManager(db_path=active_settings.db_path)
+        orchestrator = Orchestrator(
+            settings=active_settings,
+            llm_manager=manager,
+            memory_manager=mem_manager,
+        )
     return TerminalSession(
         orchestrator,
         settings=active_settings,
+        voice_manager=voice_manager,
         reader=reader,
         writer=writer,
     )
