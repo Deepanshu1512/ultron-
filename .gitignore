@@ -1,0 +1,57 @@
+# Secrets & environment configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*secret*
+*credentials*.json
+*token*.json
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local databases & runtime logs
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+logs/
+
+# Runtime captures, personal recordings & local models
+screenshots/
+captures/
+recordings/
+models/
+weights/
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.ogg
+*.bin
+*.gguf
+*.onnx
+*.safetensors
+*.pt
+*.pth
+
+# IDE / OS noise
+.DS_Store
+Thumbs.db
