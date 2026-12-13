@@ -1,0 +1,131 @@
+"""Desktop UI application entry point for ULTRON (PySide6)."""
+
+from __future__ import annotations
+
+import sys
+from dataclasses import dataclass
+from typing import Optional
+
+from PySide6.QtWidgets import QApplication
+
+from brain.llm_manager import LLMManager
+from config.settings import Settings
+from core.logger import configure_logger
+from core.orchestrator import Orchestrator
+from interface.desktop_ui.backend import DesktopBackendService
+from interface.desktop_ui.main_window import UltronMainWindow
+from interface.desktop_ui.theme import apply_theme
+from memory.memory_manager import MemoryManager
+from voice.conversation import VoiceConversationManager
+
+
+@dataclass
+class DesktopSession:
+    """Own ULTRON's desktop window and shared backend lifecycle cleanly."""
+
+    settings: Settings
+    orchestrator: Orchestrator
+    backend: DesktopBackendService
+    app: QApplication
+    window: UltronMainWindow
+    voice_manager: Optional[VoiceConversationManager] = None
+    _closed: bool = False
+
+    def close(self) -> None:
+        """Close workers, voice resources, HTTP clients, memory DB, and permission store once."""
+        if self._closed:
+            return
+        self._closed = True
+        self.window.shutdown()
+
+        close_voice = getattr(self.voice_manager, "close", None)
+        if callable(close_voice):
+            close_voice()
+
+        llm = getattr(self.orchestrator, "llm_manager", None)
+        close_llm = getattr(llm, "close", None)
+        if callable(close_llm):
+            close_llm()
+
+        memory_mgr = getattr(self.orchestrator, "memory_manager", None)
+        close_memory = getattr(memory_mgr, "close", None)
+        if callable(close_memory):
+            close_memory()
+
+        exec_eng = getattr(self.orchestrator, "execution_engine", None)
+        perms = getattr(exec_eng, "permission_engine", None)
+        close_perms = getattr(perms, "close", None)
+        if callable(close_perms):
+            close_perms()
+
+
+def build_desktop_application(
+    *,
+    settings: Optional[Settings] = None,
+    llm_manager: Optional[LLMManager] = None,
+    orchestrator: Optional[Orchestrator] = None,
+    memory_manager: Optional[MemoryManager] = None,
+    voice_manager: Optional[VoiceConversationManager] = None,
+    qapp: Optional[QApplication] = None,
+    auto_refresh: bool = True,
+) -> DesktopSession:
+    """Create a themed PySide6 session wired to one shared ULTRON backend stack."""
+    active_settings = settings or Settings()
+    configure_logger(active_settings)
+
+    app = qapp or QApplication.instance()
+    if app is None:
+        app = QApplication(sys.argv[:1])
+    apply_theme(app)
+
+    if orchestrator is None:
+        manager = llm_manager or LLMManager(config=Orchestrator._llm_config(active_settings))
+        mem_manager = memory_manager or MemoryManager(db_path=active_settings.db_path)
+        orchestrator = Orchestrator(
+            settings=active_settings,
+            llm_manager=manager,
+            memory_manager=mem_manager,
+        )
+
+    backend = DesktopBackendService(
+        orchestrator,
+        settings=active_settings,
+        voice_manager=voice_manager,
+    )
+
+    session_holder: dict[str, DesktopSession] = {}
+
+    def _on_window_close() -> None:
+        sess = session_holder.get("session")
+        if sess is not None:
+            sess.close()
+
+    window = UltronMainWindow(
+        backend,
+        on_close=_on_window_close,
+        auto_refresh=auto_refresh,
+    )
+    session = DesktopSession(
+        settings=active_settings,
+        orchestrator=orchestrator,
+        backend=backend,
+        app=app,
+        window=window,
+        voice_manager=voice_manager,
+    )
+    session_holder["session"] = session
+    return session
+
+
+def main() -> int:
+    """Launch ULTRON's PySide6 Desktop Command Center."""
+    session = build_desktop_application()
+    try:
+        session.window.show()
+        return int(session.app.exec())
+    finally:
+        session.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

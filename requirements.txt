@@ -3,6 +3,14 @@ pydantic==2.14.4
 pydantic-settings==2.16.3
 loguru==0.8.0
 httpx==0.29.0
+sounddevice==0.5.6
+numpy==2.5.5
+faster-whisper==1.2.1
+mss==10.2.0
+pillow==13.0.0
+psutil==7.2.2
+PySide6-Essentials==6.12.1
 
 # Development dependencies
 pytest==9.2.0
+pytest-asyncio==1.5.0

@@ -1,0 +1,968 @@
+"""Modular view pages (Sections A-I) for ULTRON's PySide6 desktop interface."""
+
+from __future__ import annotations
+
+import html
+from typing import Any, Callable, Dict, List, Optional, Sequence
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QTextCursor
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from interface.desktop_ui.backend import (
+    DesktopBackendService,
+    HomeSnapshot,
+    MemorySnapshot,
+    PermissionsSnapshot,
+)
+from interface.desktop_ui.theme import PALETTE
+from interface.desktop_ui.widgets import MetricTile, PlannedBanner, SectionCard, StatusBadge
+from interface.desktop_ui.workers import WorkerCoordinator
+
+
+def _make_readonly_table(headers: Sequence[str]) -> QTableWidget:
+    table = QTableWidget(0, len(headers))
+    table.setHorizontalHeaderLabels(list(headers))
+    table.setAlternatingRowColors(True)
+    table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+    table.verticalHeader().setVisible(False)
+    table.horizontalHeader().setStretchLastSection(True)
+    table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+    table.setMinimumHeight(140)
+    return table
+
+
+def _fill_table(table: QTableWidget, rows: Sequence[Sequence[str]], *, empty_text: str = "") -> None:
+    table.setRowCount(0)
+    if not rows:
+        if empty_text:
+            table.setRowCount(1)
+            item = QTableWidgetItem(empty_text)
+            item.setForeground(Qt.GlobalColor.gray)
+            table.setItem(0, 0, item)
+            table.setSpan(0, 0, 1, max(1, table.columnCount()))
+        return
+    table.clearSpans()
+    table.setRowCount(len(rows))
+    for r_idx, row in enumerate(rows):
+        for c_idx, val in enumerate(row):
+            table.setItem(r_idx, c_idx, QTableWidgetItem(str(val)))
+
+
+def _scroll_page(inner: QWidget) -> QScrollArea:
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.Shape.NoFrame)
+    scroll.setWidget(inner)
+    return scroll
+
+
+class BaseSectionPage(QWidget):
+    """Base layout container providing consistent header spacing and background task helpers."""
+
+    def __init__(
+        self,
+        title: str,
+        subtitle: str,
+        backend: DesktopBackendService,
+        workers: WorkerCoordinator,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.backend = backend
+        self.workers = workers
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        content = QWidget()
+        self._content_layout = QVBoxLayout(content)
+        self._content_layout.setContentsMargins(24, 22, 24, 24)
+        self._content_layout.setSpacing(16)
+
+        header = QHBoxLayout()
+        title_box = QVBoxLayout()
+        title_box.setSpacing(3)
+        self.page_title = QLabel(title)
+        self.page_title.setObjectName("PageTitle")
+        title_box.addWidget(self.page_title)
+
+        self.page_subtitle = QLabel(subtitle)
+        self.page_subtitle.setObjectName("PageSubtitle")
+        self.page_subtitle.setWordWrap(True)
+        title_box.addWidget(self.page_subtitle)
+        header.addLayout(title_box, 1)
+
+        self.header_actions = QHBoxLayout()
+        self.header_actions.setSpacing(8)
+        header.addLayout(self.header_actions)
+        self._content_layout.addLayout(header)
+
+        self.body_layout = QVBoxLayout()
+        self.body_layout.setSpacing(14)
+        self._content_layout.addLayout(self.body_layout)
+        self._content_layout.addStretch(1)
+
+        outer.addWidget(_scroll_page(content))
+
+    def refresh(self) -> None:
+        """Refresh page contents from backend if applicable."""
+
+
+# ======================================================================
+# A. HOME / COMMAND CENTER
+# ======================================================================
+class HomePage(BaseSectionPage):
+    """Command center showing identity, live host metrics, tasks, and quick actions."""
+
+    navigate_requested = Signal(str)
+    status_updated = Signal(object)
+
+    def __init__(
+        self,
+        backend: DesktopBackendService,
+        workers: WorkerCoordinator,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(
+            "Command Center",
+            "Local system telemetry, active intelligence state, and verified task activity.",
+            backend,
+            workers,
+            parent,
+        )
+        self._refreshing = False
+
+        self.conn_badge = StatusBadge("Not Checked", tone="neutral")
+        self.refresh_btn = QPushButton("Refresh Telemetry")
+        self.refresh_btn.setObjectName("PrimaryButton")
+        self.refresh_btn.clicked.connect(self.refresh)
+        self.header_actions.addWidget(self.conn_badge)
+        self.header_actions.addWidget(self.refresh_btn)
+
+        # Metric Grid (4 tiles)
+        grid = QGridLayout()
+        grid.setSpacing(12)
+        self.tile_model = MetricTile("Model & Connection", backend.settings.ollama_model, "Awaiting status check")
+        self.tile_mode = MetricTile("Active Mode", "Safe-Tier Interactive", "Explicit permissions required")
+        self.tile_cpu = MetricTile("CPU Load", "—", "Measured via ExecutionEngine")
+        self.tile_ram = MetricTile("Memory Usage", "—", "Measured via ExecutionEngine")
+        grid.addWidget(self.tile_model, 0, 0)
+        grid.addWidget(self.tile_mode, 0, 1)
+        grid.addWidget(self.tile_cpu, 0, 2)
+        grid.addWidget(self.tile_ram, 0, 3)
+        self.body_layout.addLayout(grid)
+
+        # Quick Controls
+        controls_card = SectionCard(
+            "Quick Controls",
+            "Every action passes through ULTRON's Orchestrator and PermissionEngine.",
+        )
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+
+        self.btn_open_chat = QPushButton("Open Chat")
+        self.btn_open_chat.clicked.connect(lambda: self.navigate_requested.emit("chat"))
+        self.btn_check_conn = QPushButton("Check Model Server")
+        self.btn_check_conn.clicked.connect(self._check_connection_only)
+        self.btn_reset_ctx = QPushButton("Reset Conversation Context")
+        self.btn_reset_ctx.clicked.connect(self._reset_context)
+        self.btn_open_perms = QPushButton("Inspect Permissions")
+        self.btn_open_perms.clicked.connect(lambda: self.navigate_requested.emit("permissions"))
+
+        for btn in (self.btn_open_chat, self.btn_check_conn, self.btn_reset_ctx, self.btn_open_perms):
+            btn_row.addWidget(btn)
+        btn_row.addStretch(1)
+        controls_card.body_layout.addLayout(btn_row)
+
+        self.feedback_label = QLabel("")
+        self.feedback_label.setObjectName("MutedText")
+        self.feedback_label.setWordWrap(True)
+        controls_card.body_layout.addWidget(self.feedback_label)
+        self.body_layout.addWidget(controls_card)
+
+        # Tasks + Audit side by side
+        lower_row = QHBoxLayout()
+        lower_row.setSpacing(12)
+
+        tasks_card = SectionCard("Recent Tasks", "Tracked live in TaskManager during this session.")
+        self.tasks_table = _make_readonly_table(["Time", "Task ID", "Status", "Input"])
+        tasks_card.body_layout.addWidget(self.tasks_table)
+        lower_row.addWidget(tasks_card, 1)
+
+        audit_card = SectionCard("Recent Security Activity", "Latest events recorded by PermissionStore.")
+        self.audit_table = _make_readonly_table(["Event", "Action", "Outcome"])
+        audit_card.body_layout.addWidget(self.audit_table)
+        lower_row.addWidget(audit_card, 1)
+
+        self.body_layout.addLayout(lower_row)
+
+    def refresh(self) -> None:
+        self._fetch_home(check_llm=True)
+
+    def refresh_local_only(self) -> None:
+        self._fetch_home(check_llm=False)
+
+    def _fetch_home(self, *, check_llm: bool) -> None:
+        if self._refreshing:
+            return
+        self._refreshing = True
+        self.refresh_btn.setEnabled(False)
+        self.feedback_label.setText("Refreshing telemetry...")
+        self.workers.submit(
+            self.backend.get_home_snapshot,
+            check_llm=check_llm,
+            on_success=self._apply_snapshot,
+            on_error=self._handle_error,
+            on_done=self._finish_refresh,
+        )
+
+    def _finish_refresh(self) -> None:
+        self._refreshing = False
+        self.refresh_btn.setEnabled(True)
+
+    def _handle_error(self, message: str) -> None:
+        self.conn_badge.set_state("Status Error", tone="error")
+        self.feedback_label.setText(f"Unable to refresh telemetry: {message}")
+
+    def _apply_snapshot(self, snap: HomeSnapshot) -> None:
+        self.status_updated.emit(snap)
+        if snap.ollama_connected and snap.model_installed is True:
+            self.conn_badge.set_state("Model Ready", tone="ok")
+            self.tile_model.set_metric(snap.model_name, snap.connection_detail)
+        elif snap.ollama_connected and snap.model_installed is False:
+            self.conn_badge.set_state("Model Missing", tone="warn")
+            self.tile_model.set_metric("Missing Model", snap.connection_detail)
+        elif snap.ollama_connected:
+            self.conn_badge.set_state("Connected", tone="warn")
+            self.tile_model.set_metric(snap.model_name, snap.connection_detail)
+        else:
+            tone = "error" if snap.connection_label == "Unavailable" else "neutral"
+            self.conn_badge.set_state(snap.connection_label, tone=tone)
+            self.tile_model.set_metric(snap.connection_label, snap.connection_detail)
+
+        counts = snap.permission_counts
+        self.tile_mode.set_metric(
+            f"{counts.get('default_safe', 0)} SAFE · {counts.get('user_granted', 0)} Granted",
+            snap.mode,
+        )
+
+        if snap.system_status is not None:
+            st = snap.system_status
+            self.tile_cpu.set_metric(
+                f"{st.get('cpu_percent', 0)}%",
+                f"{st.get('os_name', 'Host')} · Python {st.get('python_version', '')}",
+            )
+            self.tile_ram.set_metric(
+                f"{st.get('memory_percent', 0)}%",
+                f"{st.get('memory_used_mb', 0)} / {st.get('memory_total_mb', 0)} MB · "
+                f"Disk {st.get('disk_free_gb', 0)}/{st.get('disk_total_gb', 0)} GB free",
+            )
+        else:
+            err = snap.system_error or "Unavailable"
+            self.tile_cpu.set_metric("Unavailable", err)
+            self.tile_ram.set_metric("Unavailable", err)
+
+        task_rows = [
+            (t["timestamp"], t["id"], t["status"], t["input"]) for t in snap.tasks
+        ]
+        _fill_table(self.tasks_table, task_rows, empty_text="No tasks recorded in this session yet.")
+
+        audit_rows = [
+            (ev.get("event_type", ""), ev.get("action", ""), ev.get("outcome", ""))
+            for ev in snap.recent_audit
+        ]
+        _fill_table(self.audit_table, audit_rows, empty_text="No permission audit events recorded yet.")
+        self.feedback_label.setText(f"Updated · Server {snap.server_url}")
+
+    def _check_connection_only(self) -> None:
+        self.btn_check_conn.setEnabled(False)
+        self.feedback_label.setText("Checking Ollama server...")
+        self.workers.submit(
+            self.backend.check_connection_status,
+            on_success=self._on_conn_checked,
+            on_error=self._handle_error,
+            on_done=lambda: self.btn_check_conn.setEnabled(True),
+        )
+
+    def _on_conn_checked(self, info: Dict[str, Any]) -> None:
+        if info.get("connected") and info.get("model_installed") is True:
+            self.conn_badge.set_state("Model Ready", tone="ok")
+        elif info.get("connected"):
+            self.conn_badge.set_state(info.get("label", "Connected"), tone="warn")
+        else:
+            self.conn_badge.set_state("Unavailable", tone="error")
+        self.tile_model.set_metric(info.get("model_name", ""), info.get("detail", ""))
+        self.feedback_label.setText(info.get("detail", ""))
+
+    def _reset_context(self) -> None:
+        self.backend.reset_conversation_context()
+        self.feedback_label.setText("Short-term conversation context reset. Persistent memories preserved.")
+
+
+# ======================================================================
+# B. CHAT INTERFACE
+# ======================================================================
+class ChatPage(BaseSectionPage):
+    """Foundational chat panel wired to Orchestrator.process_input() off the UI thread."""
+
+    turn_completed = Signal()
+
+    def __init__(
+        self,
+        backend: DesktopBackendService,
+        workers: WorkerCoordinator,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(
+            "Chat Interface",
+            "Direct conversation through Orchestrator (persistent memory retrieval + controlled intents).",
+            backend,
+            workers,
+            parent,
+        )
+        self._busy = False
+        self._messages: List[Dict[str, str]] = []
+
+        self.phase_badge = StatusBadge("Phase 1 · Sync Turns", tone="accent")
+        self.header_actions.addWidget(self.phase_badge)
+
+        self.transcript = QTextEdit()
+        self.transcript.setReadOnly(True)
+        self.transcript.setMinimumHeight(340)
+        self.transcript.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.body_layout.addWidget(self.transcript, 1)
+
+        self.status_line = QLabel("Ready. Messages go through Orchestrator.process_input().")
+        self.status_line.setObjectName("MutedText")
+        self.status_line.setWordWrap(True)
+        self.body_layout.addWidget(self.status_line)
+
+        composer = QHBoxLayout()
+        composer.setSpacing(8)
+        self.input_box = QLineEdit()
+        self.input_box.setPlaceholderText("Message ULTRON (Enter to send)...")
+        self.input_box.returnPressed.connect(self.send_current_input)
+        composer.addWidget(self.input_box, 1)
+
+        self.send_btn = QPushButton("Send")
+        self.send_btn.setObjectName("PrimaryButton")
+        self.send_btn.clicked.connect(self.send_current_input)
+        composer.addWidget(self.send_btn)
+
+        self.stop_btn = QPushButton("Stop (Phase 2)")
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.setToolTip("Token streaming and cancellation will be added in Phase 2.")
+        composer.addWidget(self.stop_btn)
+
+        self.voice_btn = QPushButton("Voice (Phase 3)")
+        self.voice_btn.setEnabled(False)
+        self.voice_btn.setToolTip("Voice UI controls will be connected in Phase 3.")
+        composer.addWidget(self.voice_btn)
+
+        self.reset_btn = QPushButton("Reset Context")
+        self.reset_btn.clicked.connect(self.reset_conversation)
+        composer.addWidget(self.reset_btn)
+
+        self.body_layout.addLayout(composer)
+        self._render_transcript()
+
+    def refresh(self) -> None:
+        msgs = self.backend.get_recent_messages()
+        if msgs and not self._messages:
+            self._messages = msgs
+            self._render_transcript()
+
+    def send_current_input(self) -> None:
+        text = self.input_box.text().strip()
+        if not text or self._busy:
+            return
+        self._busy = True
+        self.input_box.clear()
+        self.input_box.setEnabled(False)
+        self.send_btn.setEnabled(False)
+        self.reset_btn.setEnabled(False)
+        self._messages.append({"role": "user", "content": text})
+        self._render_transcript()
+        self.status_line.setText("ULTRON is thinking...")
+
+        self.workers.submit(
+            self.backend.send_chat_message,
+            text,
+            on_success=self._on_reply,
+            on_error=self._on_error,
+            on_done=self._on_done,
+        )
+
+    def _on_reply(self, outcome: Dict[str, Any]) -> None:
+        if "error" in outcome:
+            reply_text = f"Error: {outcome['error']}"
+            self._messages.append({"role": "error", "content": reply_text})
+            self.status_line.setText(str(outcome["error"]))
+        else:
+            result = outcome.get("result") if isinstance(outcome, dict) else None
+            response = result.get("response") if isinstance(result, dict) else None
+            if not isinstance(response, str) or not response.strip():
+                msg = "The language model returned an unusable response."
+                self._messages.append({"role": "error", "content": msg})
+                self.status_line.setText(msg)
+            else:
+                self._messages.append({"role": "assistant", "content": response})
+                self.status_line.setText(f"Completed task {str(outcome.get('task_id', ''))[:8]}.")
+        self._render_transcript()
+        self.turn_completed.emit()
+
+    def _on_error(self, message: str) -> None:
+        self._messages.append({"role": "error", "content": f"Request failed: {message}"})
+        self._render_transcript()
+        self.status_line.setText(f"Request failed: {message}")
+
+    def _on_done(self) -> None:
+        self._busy = False
+        self.input_box.setEnabled(True)
+        self.send_btn.setEnabled(True)
+        self.reset_btn.setEnabled(True)
+        self.input_box.setFocus()
+
+    def reset_conversation(self) -> None:
+        if self._busy:
+            return
+        self.backend.reset_conversation_context()
+        self._messages.clear()
+        self._render_transcript()
+        self.status_line.setText("Conversation context cleared. Persistent SQLite memories remain intact.")
+
+    def _render_transcript(self) -> None:
+        if not self._messages:
+            self.transcript.setHtml(
+                f"<div style='color:{PALETTE['text_muted']}; padding:12px;'>"
+                "No messages in this session yet. Type a message below to talk with ULTRON."
+                "</div>"
+            )
+            return
+        blocks: List[str] = []
+        for entry in self._messages:
+            role = entry.get("role", "user")
+            safe_text = html.escape(entry.get("content", "")).replace("\n", "<br>")
+            if role == "user":
+                label = "YOU"
+                color = PALETTE["text_secondary"]
+                bg = PALETTE["bg_card"]
+                border = PALETTE["border_subtle"]
+            elif role == "error":
+                label = "ULTRON · ERROR"
+                color = PALETTE["error_fg"]
+                bg = PALETTE["error_bg"]
+                border = "#4F2227"
+            else:
+                label = "ULTRON"
+                color = PALETTE["accent"]
+                bg = PALETTE["bg_surface"]
+                border = PALETTE["border_strong"]
+            blocks.append(
+                f"<div style='background-color:{bg}; border:1px solid {border}; border-radius:8px; "
+                f"padding:10px 12px; margin-bottom:10px;'>"
+                f"<div style='color:{color}; font-size:11px; font-weight:700; margin-bottom:4px;'>{label}</div>"
+                f"<div style='color:{PALETTE['text_primary']}; line-height:1.45;'>{safe_text}</div>"
+                f"</div>"
+            )
+        self.transcript.setHtml("".join(blocks))
+        self.transcript.moveCursor(QTextCursor.MoveOperation.End)
+
+
+# ======================================================================
+# C. VOICE CENTER (Phase 3 UI Integration)
+# ======================================================================
+class VoicePage(BaseSectionPage):
+    """Voice status view adhering strictly to explicit-mic privacy rules."""
+
+    def __init__(
+        self,
+        backend: DesktopBackendService,
+        workers: WorkerCoordinator,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(
+            "Voice Center",
+            "Speech recognition and TTS subsystem telemetry (microphone never activates silently).",
+            backend,
+            workers,
+            parent,
+        )
+        self.refresh_btn = QPushButton("Refresh Status")
+        self.refresh_btn.clicked.connect(self.refresh)
+        self.header_actions.addWidget(StatusBadge("UI Controls · Phase 3", tone="planned"))
+        self.header_actions.addWidget(self.refresh_btn)
+
+        self.body_layout.addWidget(
+            PlannedBanner(
+                "Phase 3 — Planned UI",
+                "VoiceConversationManager (Faster-Whisper STT + Windows SAPI TTS) is active in CLI via /voice. "
+                "Interactive desktop buttons are staged for Phase 3 so microphone controls stay explicit.",
+            )
+        )
+
+        grid = QGridLayout()
+        grid.setSpacing(12)
+        self.tile_mic = MetricTile("Microphone", "OFF", "Never accessed silently")
+        self.tile_stt = MetricTile("Recognition Engine", "Faster-Whisper", "Hindi / English / Hinglish")
+        self.tile_tts = MetricTile("Speech Output", "Windows SAPI", "Local synthesis")
+        self.tile_lang = MetricTile("Language Mode", "auto", "Configurable per session")
+        grid.addWidget(self.tile_mic, 0, 0)
+        grid.addWidget(self.tile_stt, 0, 1)
+        grid.addWidget(self.tile_tts, 0, 2)
+        grid.addWidget(self.tile_lang, 0, 3)
+        self.body_layout.addLayout(grid)
+
+        controls = SectionCard("Planned Voice Controls (Phase 3)")
+        row = QHBoxLayout()
+        for label in ("Start Voice (Phase 3)", "Push-to-Talk (Phase 3)", "Mute Mic (Phase 3)", "Stop Speech (Phase 3)"):
+            btn = QPushButton(label)
+            btn.setEnabled(False)
+            row.addWidget(btn)
+        row.addStretch(1)
+        controls.body_layout.addLayout(row)
+        self.note_label = QLabel("")
+        self.note_label.setObjectName("MutedText")
+        controls.body_layout.addWidget(self.note_label)
+        self.body_layout.addWidget(controls)
+
+    def refresh(self) -> None:
+        st = self.backend.get_voice_overview()
+        if st["active"]:
+            self.tile_mic.set_metric("Active (Explicit)", f"Listening: {st['listening']} · Muted: {st['muted']}")
+        else:
+            self.tile_mic.set_metric("OFF", "Explicit user start required")
+        self.tile_tts.set_metric("Speaking" if st["speaking"] else "Idle", "Windows Speech API")
+        self.tile_lang.set_metric(str(st["language"]), st.get("last_error") or "No errors")
+        self.note_label.setText(st["note"])
+
+
+# ======================================================================
+# D. VISUAL INTELLIGENCE (Phase 5 Planned)
+# ======================================================================
+class VisionPage(BaseSectionPage):
+    """Planned camera and visual intelligence workspace (Camera OFF by default)."""
+
+    def __init__(
+        self,
+        backend: DesktopBackendService,
+        workers: WorkerCoordinator,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(
+            "Visual Intelligence",
+            "Camera observation, scene understanding, and gesture recognition.",
+            backend,
+            workers,
+            parent,
+        )
+        self.header_actions.addWidget(StatusBadge("Planned · Phase 5", tone="planned"))
+        self.body_layout.addWidget(
+            PlannedBanner(
+                "Phase 5 — Planned",
+                "Camera subsystem is not active in Phase 1. Camera hardware stays OFF by default with no silent capture. "
+                "Consent-based facial recognition and object/scene understanding will be integrated in Phase 5.",
+            )
+        )
+
+        card = SectionCard("Camera Preview & Controls (Unavailable in Phase 1)")
+        preview = QLabel("Camera OFF — No visual capture device enabled.")
+        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        preview.setMinimumHeight(200)
+        preview.setStyleSheet(
+            f"background-color: {PALETTE['bg_input']}; border: 1px dashed {PALETTE['border_strong']}; "
+            f"border-radius: 8px; color: {PALETTE['text_muted']};"
+        )
+        card.body_layout.addWidget(preview)
+
+        row = QHBoxLayout()
+        for label in ("Enable Camera (Phase 5)", "Capture Frame (Phase 5)", "Disable Camera (Phase 5)"):
+            btn = QPushButton(label)
+            btn.setEnabled(False)
+            row.addWidget(btn)
+        row.addStretch(1)
+        card.body_layout.addLayout(row)
+        self.body_layout.addWidget(card)
+
+
+# ======================================================================
+# E. MEMORY CENTER
+# ======================================================================
+class MemoryPage(BaseSectionPage):
+    """Connected read-only view of ULTRON's ContextManager and SQLite MemoryManager."""
+
+    def __init__(
+        self,
+        backend: DesktopBackendService,
+        workers: WorkerCoordinator,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(
+            "Memory Center",
+            "Live inspection of short-term session context and local SQLite long-term memory.",
+            backend,
+            workers,
+            parent,
+        )
+        self.refresh_btn = QPushButton("Refresh Memories")
+        self.refresh_btn.clicked.connect(self.refresh)
+        self.header_actions.addWidget(StatusBadge("Read-Only · Full UI Phase 2", tone="accent"))
+        self.header_actions.addWidget(self.refresh_btn)
+
+        self.body_layout.addWidget(
+            PlannedBanner(
+                "Phase 2 — Write Controls",
+                "Reads directly from the existing SQLite database (no duplicate store). Search, Add, and Delete UI "
+                "controls will be wired in Phase 2 (existing /memory terminal commands work today).",
+            )
+        )
+
+        grid = QGridLayout()
+        grid.setSpacing(12)
+        self.tile_short = MetricTile("Short-Term Messages", "—", "In-memory ContextManager turns")
+        self.tile_long = MetricTile("Persistent Memories", "—", "Stored locally in SQLite")
+        self.tile_db = MetricTile("Database Path", backend.settings.db_path, "Single local SQLite store")
+        grid.addWidget(self.tile_short, 0, 0)
+        grid.addWidget(self.tile_long, 0, 1)
+        grid.addWidget(self.tile_db, 0, 2)
+        self.body_layout.addLayout(grid)
+
+        card = SectionCard("Saved Long-Term & Episodic Memories")
+        self.memory_table = _make_readonly_table(["ID", "Category", "Importance", "Source", "Updated", "Content"])
+        card.body_layout.addWidget(self.memory_table)
+        self.error_label = QLabel("")
+        self.error_label.setObjectName("MutedText")
+        card.body_layout.addWidget(self.error_label)
+        self.body_layout.addWidget(card)
+
+    def refresh(self) -> None:
+        self.refresh_btn.setEnabled(False)
+        self.workers.submit(
+            self.backend.get_memory_snapshot,
+            on_success=self._apply_snapshot,
+            on_error=lambda msg: self.error_label.setText(msg),
+            on_done=lambda: self.refresh_btn.setEnabled(True),
+        )
+
+    def _apply_snapshot(self, snap: MemorySnapshot) -> None:
+        self.tile_short.set_metric(str(len(snap.short_term_messages)), "Bounded active turn buffer")
+        self.tile_db.set_metric(snap.db_path, "Read permission: " + ("Allowed" if snap.read_allowed else "Denied"))
+        if snap.error:
+            self.tile_long.set_metric("Unavailable", snap.error)
+            self.error_label.setText(snap.error)
+            _fill_table(self.memory_table, [], empty_text=snap.error)
+            return
+
+        self.error_label.setText("")
+        self.tile_long.set_metric(str(len(snap.long_term_records)), "Active SQLite records loaded")
+        rows = [
+            (
+                r["id"],
+                r["category"],
+                f"{float(r['importance']):.2f}",
+                r["source"],
+                str(r["updated_at"])[:19],
+                r["content"],
+            )
+            for r in snap.long_term_records
+        ]
+        _fill_table(self.memory_table, rows, empty_text="No persistent memories saved yet.")
+
+
+# ======================================================================
+# F. COMPUTER CONTROL
+# ======================================================================
+class ComputerPage(BaseSectionPage):
+    """Workspace roots, registered actions, and SAFE-tier inspections via ExecutionEngine."""
+
+    def __init__(
+        self,
+        backend: DesktopBackendService,
+        workers: WorkerCoordinator,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(
+            "Computer Control",
+            "Inspect approved workspace roots, registered automation capabilities, and SAFE desktop telemetry.",
+            backend,
+            workers,
+            parent,
+        )
+        self.header_actions.addWidget(StatusBadge("SAFE Inspection · Phase 4 Controls", tone="accent"))
+
+        self.body_layout.addWidget(
+            PlannedBanner(
+                "Phase 4 — Controlled Actions",
+                "All inspections below pass through Orchestrator -> ExecutionEngine -> PermissionEngine. "
+                "Mouse, keyboard, screenshot viewer, and app-launch controls will be exposed in Phase 4.",
+            )
+        )
+
+        overview = backend.get_computer_overview()
+        meta_card = SectionCard("Registered Capabilities & Workspace Boundaries")
+        self.workspaces_label = QLabel(
+            "Approved Workspaces: " + (", ".join(overview.workspaces) or "None configured")
+        )
+        self.workspaces_label.setObjectName("MonoText")
+        self.workspaces_label.setWordWrap(True)
+        meta_card.body_layout.addWidget(self.workspaces_label)
+
+        self.actions_label = QLabel(
+            "Registered Handlers: " + (", ".join(overview.registered_actions) or "None")
+        )
+        self.actions_label.setObjectName("MutedText")
+        self.actions_label.setWordWrap(True)
+        meta_card.body_layout.addWidget(self.actions_label)
+
+        btn_row = QHBoxLayout()
+        self.btn_active_win = QPushButton("Inspect Active Window (SAFE)")
+        self.btn_active_win.clicked.connect(self._inspect_active_window)
+        self.btn_list_apps = QPushButton("List Running & Registered Apps (SAFE)")
+        self.btn_list_apps.clicked.connect(self._inspect_apps)
+        btn_row.addWidget(self.btn_active_win)
+        btn_row.addWidget(self.btn_list_apps)
+        btn_row.addStretch(1)
+        meta_card.body_layout.addLayout(btn_row)
+        self.body_layout.addWidget(meta_card)
+
+        result_card = SectionCard("Latest Verified Execution Output")
+        self.output_box = QTextEdit()
+        self.output_box.setReadOnly(True)
+        self.output_box.setMinimumHeight(200)
+        self.output_box.setPlainText("Click an inspection button above to run a SAFE ExecutionEngine check.")
+        result_card.body_layout.addWidget(self.output_box)
+        self.body_layout.addWidget(result_card)
+
+    def _inspect_active_window(self) -> None:
+        self.btn_active_win.setEnabled(False)
+        self.workers.submit(
+            self.backend.inspect_active_window,
+            on_success=self._render_outcome,
+            on_error=lambda err: self.output_box.setPlainText(f"Inspection failed: {err}"),
+            on_done=lambda: self.btn_active_win.setEnabled(True),
+        )
+
+    def _inspect_apps(self) -> None:
+        self.btn_list_apps.setEnabled(False)
+        self.workers.submit(
+            self.backend.inspect_applications,
+            on_success=self._render_outcome,
+            on_error=lambda err: self.output_box.setPlainText(f"Inspection failed: {err}"),
+            on_done=lambda: self.btn_list_apps.setEnabled(True),
+        )
+
+    def _render_outcome(self, outcome: Dict[str, Any]) -> None:
+        lines = [
+            f"Action: {outcome.get('action_name')}  |  Status: {outcome.get('status')}  |  Verified: {outcome.get('verified')}",
+            f"Action ID: {outcome.get('action_id')}  |  Timestamp: {outcome.get('timestamp')}",
+        ]
+        if outcome.get("error"):
+            lines.append(f"Error: {outcome['error']}")
+        res = outcome.get("result")
+        if isinstance(res, dict):
+            lines.append("")
+            if "title" in res:
+                lines.append(f"Title: {res.get('title')}")
+                lines.append(f"Process: {res.get('process_name')} (PID {res.get('pid')})")
+                lines.append(f"Geometry: {res.get('width')}x{res.get('height')}")
+            if "applications" in res:
+                apps = res.get("applications") or []
+                lines.append(f"Running applications ({len(apps)}):")
+                for item in apps[:20]:
+                    lines.append(f"  - {item.get('name')} (PID {item.get('pid')})")
+            if "installed_applications" in res:
+                installed = res.get("installed_applications") or []
+                lines.append(f"Installed registered applications ({len(installed)}):")
+                for item in installed:
+                    lines.append(f"  - {item.get('name')} ({item.get('executable')})")
+        self.output_box.setPlainText("\n".join(lines))
+
+
+# ======================================================================
+# G. PERMISSION CENTER
+# ======================================================================
+class PermissionsPage(BaseSectionPage):
+    """Real-time inspection of PermissionEngine tiers, active grants, and SQLite audit log."""
+
+    def __init__(
+        self,
+        backend: DesktopBackendService,
+        workers: WorkerCoordinator,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(
+            "Permission Center",
+            "Live view of default SAFE permissions, user-granted capabilities, and security audit trail.",
+            backend,
+            workers,
+            parent,
+        )
+        self.refresh_btn = QPushButton("Refresh Permissions")
+        self.refresh_btn.clicked.connect(self.refresh)
+        self.header_actions.addWidget(StatusBadge("Read-Only · Management Phase 4", tone="accent"))
+        self.header_actions.addWidget(self.refresh_btn)
+
+        self.body_layout.addWidget(
+            PlannedBanner(
+                "Phase 4 — Grant / Revoke UI",
+                "Default-deny security model is active. Interactive grant/revoke buttons with confirmation dialogs "
+                "will arrive in Phase 4 (terminal /permissions commands remain active).",
+            )
+        )
+
+        safe_card = SectionCard("Default SAFE Permissions")
+        self.safe_table = _make_readonly_table(["Action", "Tier", "Grant Type", "Target"])
+        safe_card.body_layout.addWidget(self.safe_table)
+        self.body_layout.addWidget(safe_card)
+
+        user_card = SectionCard("User-Granted Permissions (One-Time / Temporary / Permanent)")
+        self.user_table = _make_readonly_table(["Action", "Tier", "Grant Type", "Target", "Expires"])
+        user_card.body_layout.addWidget(self.user_table)
+        self.body_layout.addWidget(user_card)
+
+        audit_card = SectionCard("Security Audit Log (SQLite PermissionStore)")
+        self.audit_table = _make_readonly_table(["Timestamp", "Event", "Action", "Tier", "Outcome", "Reason"])
+        audit_card.body_layout.addWidget(self.audit_table)
+        self.body_layout.addWidget(audit_card)
+
+    def refresh(self) -> None:
+        self.refresh_btn.setEnabled(False)
+        self.workers.submit(
+            self.backend.get_permissions_snapshot,
+            on_success=self._apply_snapshot,
+            on_done=lambda: self.refresh_btn.setEnabled(True),
+        )
+
+    def _apply_snapshot(self, snap: PermissionsSnapshot) -> None:
+        _fill_table(
+            self.safe_table,
+            [(r["action"], r["tier"], r["grant_type"], r["target"]) for r in snap.default_safe],
+            empty_text="No default SAFE permissions active.",
+        )
+        _fill_table(
+            self.user_table,
+            [(r["action"], r["tier"], r["grant_type"], r["target"], r["expires_at"]) for r in snap.user_grants],
+            empty_text="No user-granted permissions active (default-deny).",
+        )
+        _fill_table(
+            self.audit_table,
+            [
+                (
+                    str(ev.get("timestamp", ""))[:19],
+                    ev.get("event_type", ""),
+                    ev.get("action", ""),
+                    ev.get("tier", ""),
+                    ev.get("outcome", ""),
+                    ev.get("reason", ""),
+                )
+                for ev in snap.audit_events
+            ],
+            empty_text="No permission audit events recorded yet.",
+        )
+
+
+# ======================================================================
+# H. MISSION CONTROL (Future Phase 7)
+# ======================================================================
+class MissionPage(BaseSectionPage):
+    """Unimplemented future module cleanly identified as unavailable."""
+
+    def __init__(
+        self,
+        backend: DesktopBackendService,
+        workers: WorkerCoordinator,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(
+            "Mission Control",
+            "Future project tracking, task orchestration, priorities, deadlines, and multi-agent workflows.",
+            backend,
+            workers,
+            parent,
+        )
+        self.header_actions.addWidget(StatusBadge("Planned · Phase 7", tone="planned"))
+        self.body_layout.addWidget(
+            PlannedBanner(
+                "Unavailable — Planned (Phase 7)",
+                "Mission Control has not been implemented yet. No placeholder project timelines, deadlines, or fake "
+                "progress bars are shown here. It will connect to multi-agent workflow orchestration in Phase 7.",
+            )
+        )
+        card = SectionCard("Planned Scope")
+        info = QLabel(
+            "• Projects & milestone tracking\n"
+            "• Task priorities, deadlines, and blockers\n"
+            "• Multi-agent execution workflows"
+        )
+        info.setObjectName("MutedText")
+        card.body_layout.addWidget(info)
+        self.body_layout.addWidget(card)
+
+
+# ======================================================================
+# I. SETTINGS
+# ======================================================================
+class SettingsPage(BaseSectionPage):
+    """Sanitized read-only configuration and local storage telemetry."""
+
+    def __init__(
+        self,
+        backend: DesktopBackendService,
+        workers: WorkerCoordinator,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(
+            "Settings",
+            "Active runtime configuration loaded from ULTRON Settings and local storage footprint.",
+            backend,
+            workers,
+            parent,
+        )
+        self.refresh_btn = QPushButton("Refresh Settings")
+        self.refresh_btn.clicked.connect(self.refresh)
+        self.header_actions.addWidget(StatusBadge("Read-Only View", tone="neutral"))
+        self.header_actions.addWidget(self.refresh_btn)
+
+        card = SectionCard(
+            "Configuration & Storage",
+            "Environment variables prefixed with ULTRON_ override defaults cleanly.",
+        )
+        self.settings_table = _make_readonly_table(["Setting", "Value"])
+        card.body_layout.addWidget(self.settings_table)
+        self.body_layout.addWidget(card)
+
+    def refresh(self) -> None:
+        data = self.backend.get_settings_snapshot()
+        rows = [
+            ("Application Name", data["app_name"]),
+            ("Ollama Server URL", data["ollama_base_url"]),
+            ("Active Model", data["ollama_model"]),
+            ("Request Timeout", data["ollama_timeout"]),
+            ("Temperature", data["ollama_temperature"]),
+            ("Max Tokens", data["ollama_max_tokens"]),
+            ("SQLite Database Path", data["db_path"]),
+            ("SQLite Database Size", data["db_size"]),
+            ("Log File Path", data["log_file"]),
+            ("Log File Size", data["log_size"]),
+            ("UI Theme", data["theme"]),
+        ]
+        _fill_table(self.settings_table, rows)
