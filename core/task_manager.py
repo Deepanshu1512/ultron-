@@ -7,9 +7,10 @@ engine – it only tracks task metadata.
 
 from __future__ import annotations
 
+import threading
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List
 
@@ -59,7 +60,7 @@ class Task:
 
     id: str
     input: Any
-    timestamp: datetime = field(default_factory=lambda: datetime.utcnow())
+    timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     status: TaskStatus = TaskStatus.PENDING
 
     def with_status(self, new_status: TaskStatus) -> "Task":
@@ -72,14 +73,10 @@ class Task:
 
 
 class TaskManager:
-    """In‑memory manager for :class:`Task` objects.
-
-    The manager stores tasks in a dict keyed by their unique ``id``.  All
-    operations are thread‑unsafe – this is acceptable for the current Phase 1
-    prototype.
-    """
+    """Thread-safe in-memory manager for :class:`Task` objects."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._tasks: Dict[str, Task] = {}
 
     # ------------------------------------------------------------------
@@ -100,7 +97,8 @@ class TaskManager:
         """
         task_id = str(uuid.uuid4())
         task = Task(id=task_id, input=input_data)
-        self._tasks[task_id] = task
+        with self._lock:
+            self._tasks[task_id] = task
         return task
 
     def get_task(self, task_id: str) -> Task:
@@ -111,14 +109,16 @@ class TaskManager:
         KeyError
             If the ``task_id`` does not exist.
         """
-        if task_id not in self._tasks:
-            raise KeyError(f"Task ID {task_id!r} not found")
-        return self._tasks[task_id]
+        with self._lock:
+            if task_id not in self._tasks:
+                raise KeyError(f"Task ID {task_id!r} not found")
+            return self._tasks[task_id]
 
     def list_tasks(self) -> List[Task]:
         """Return a list of all stored tasks in insertion order.
         """
-        return list(self._tasks.values())
+        with self._lock:
+            return list(self._tasks.values())
 
     # ------------------------------------------------------------------
     # Status handling
@@ -146,11 +146,14 @@ class TaskManager:
             If the transition from the current state to ``new_status`` is not
             permitted.
         """
-        task = self.get_task(task_id)
-        if new_status not in task.status.allowed_transitions():
-            raise ValueError(
-                f"Invalid transition from {task.status.value} to {new_status.value}"
-            )
-        updated = task.with_status(new_status)
-        self._tasks[task_id] = updated
-        return updated
+        with self._lock:
+            if task_id not in self._tasks:
+                raise KeyError(f"Task ID {task_id!r} not found")
+            task = self._tasks[task_id]
+            if new_status not in task.status.allowed_transitions():
+                raise ValueError(
+                    f"Invalid transition from {task.status.value} to {new_status.value}"
+                )
+            updated = task.with_status(new_status)
+            self._tasks[task_id] = updated
+            return updated

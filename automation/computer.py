@@ -13,6 +13,7 @@ from system.application_manager import ApplicationManager
 from system.file_manager import WorkspaceFileManager
 from system.keyboard_controller import KeyboardController
 from system.monitoring import SystemMonitor
+from system.screenshot_cache import ScreenshotCache
 from system.screen_observer import ScreenObserver
 from system.mouse_controller import MouseController
 
@@ -195,6 +196,7 @@ class ComputerAutomation:
         application_manager: Optional[ApplicationManager] = None,
         file_manager: Optional[WorkspaceFileManager] = None,
         system_monitor: Optional[SystemMonitor] = None,
+        screenshot_cache: Optional[ScreenshotCache] = None,
         allowed_roots: Optional[Sequence[Union[str, Path]]] = None,
     ) -> None:
         self._exec_eng = execution_engine or ExecutionEngine()
@@ -204,7 +206,12 @@ class ComputerAutomation:
         self._apps = application_manager or ApplicationManager(screen_observer=self._screen)
         self._files = file_manager or WorkspaceFileManager(allowed_roots=allowed_roots)
         self._monitor = system_monitor or SystemMonitor()
+        self._screenshot_cache = screenshot_cache or ScreenshotCache()
         self._register_handlers()
+
+    @property
+    def screenshot_cache(self) -> ScreenshotCache:
+        return self._screenshot_cache
 
     @property
     def execution_engine(self) -> ExecutionEngine:
@@ -424,13 +431,14 @@ class ComputerAutomation:
             shot = self._screen.capture_active_window(resolution=resolution)
         else:
             shot = self._screen.capture_primary_display(resolution=resolution)
+        artifact_id = self._screenshot_cache.put(shot)
         return {
+            "artifact_id": artifact_id,
             "scope": shot.scope,
             "width": shot.width,
             "height": shot.height,
             "format": shot.format,
             "byte_length": len(shot.image_bytes),
-            "image_bytes": shot.image_bytes,
             "captured_at": shot.captured_at,
             "active_window": asdict(shot.active_window) if shot.active_window else None,
             "verified": len(shot.image_bytes) > 0,

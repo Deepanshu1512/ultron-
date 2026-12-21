@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import Callable, Dict, Optional, Tuple
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -16,8 +17,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.events import EventKind, RuntimeEvent
 from interface.desktop_ui.backend import DesktopBackendService, HomeSnapshot
-from interface.desktop_ui.theme import fade_widget_in
+from interface.desktop_ui.theme import (
+    apply_theme,
+    current_theme_name,
+    fade_widget_in,
+)
 from interface.desktop_ui.views import (
     BaseSectionPage,
     ChatPage,
@@ -37,6 +43,8 @@ from interface.desktop_ui.workers import WorkerCoordinator
 class UltronMainWindow(QMainWindow):
     """Primary ULTRON Desktop Command Center window."""
 
+    phase_changed = Signal(str)
+
     def __init__(
         self,
         backend: DesktopBackendService,
@@ -49,6 +57,7 @@ class UltronMainWindow(QMainWindow):
         self.backend = backend
         self._on_close = on_close
         self._closed = False
+        self._bus_sub_id: Optional[str] = None
         self.workers = WorkerCoordinator(self)
 
         self.setWindowTitle(f"{backend.settings.app_name} — Command Center")
@@ -99,12 +108,12 @@ class UltronMainWindow(QMainWindow):
         sections: Tuple[Tuple[str, str, str, BaseSectionPage], ...] = (
             ("home", "Command Center", "", self.home_page),
             ("chat", "Chat", "", self.chat_page),
-            ("voice", "Voice Center", "P3", self.voice_page),
-            ("vision", "Visual Intelligence", "P5", self.vision_page),
+            ("voice", "Voice Center", "P5", self.voice_page),
+            ("vision", "Visual Intelligence", "P6", self.vision_page),
             ("memory", "Memory Center", "", self.memory_page),
             ("computer", "Computer Control", "", self.computer_page),
             ("permissions", "Permissions", "", self.permissions_page),
-            ("mission", "Mission Control", "P7", self.mission_page),
+            ("mission", "Mission Control", "P4", self.mission_page),
             ("settings", "Settings", "", self.settings_page),
         )
 
@@ -123,7 +132,7 @@ class UltronMainWindow(QMainWindow):
         model_footer.setWordWrap(True)
         side_layout.addWidget(model_footer)
 
-        phase_footer = StatusBadge("Phase 1 · Foundation", tone="accent")
+        phase_footer = StatusBadge("Phase 3 · Desktop v2", tone="accent")
         side_layout.addWidget(phase_footer)
 
         shell_layout.addWidget(sidebar)
@@ -171,13 +180,42 @@ class UltronMainWindow(QMainWindow):
         # Cross-page wiring
         self.home_page.navigate_requested.connect(self.navigate_to)
         self.home_page.status_updated.connect(self._on_home_status)
+        self.home_page.theme_toggle_requested.connect(self.toggle_theme)
         self.chat_page.turn_completed.connect(self.home_page.refresh_local_only)
+        self.settings_page.theme_changed.connect(self.switch_theme)
+        self.phase_changed.connect(self.home_page.set_orb_phase)
+
+        # Subscribe cleanly to RuntimeEventBus -> marshal onto GUI thread via Qt Signal.
+        bus = self.backend.event_bus
+        if bus is not None:
+            self._bus_sub_id = bus.subscribe(self._on_runtime_event, kinds={EventKind.STATE_CHANGE})
 
         self.current_section = ""
         self.navigate_to("home", animate=False)
 
         if auto_refresh:
             QTimer.singleShot(0, self.home_page.refresh)
+
+    def _on_runtime_event(self, event: RuntimeEvent) -> None:
+        if self._closed:
+            return
+        phase = event.payload.get("phase")
+        if isinstance(phase, str):
+            self.phase_changed.emit(phase)
+
+    def switch_theme(self, theme_name: str) -> None:
+        """Apply Steel Cyan or Crimson Core theme live without restarting."""
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            apply_theme(app, theme_name)
+        self.home_page.orb.update()
+        self.chat_page.refresh_theme()
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def toggle_theme(self) -> None:
+        next_theme = "crimson_core" if current_theme_name() == "steel_cyan" else "steel_cyan"
+        self.switch_theme(next_theme)
 
     def navigate_to(self, key: str, *, animate: bool = True) -> None:
         """Switch active stack section cleanly and refresh its data."""
@@ -210,10 +248,15 @@ class UltronMainWindow(QMainWindow):
         super().closeEvent(event)
 
     def shutdown(self) -> None:
-        """Cleanly terminate background workers and close owned backend resources once."""
+        """Cleanly terminate background workers, orb timer, event sub, and owned backend once."""
         if self._closed:
             return
         self._closed = True
+        bus = self.backend.event_bus
+        if bus is not None and self._bus_sub_id is not None:
+            bus.unsubscribe(self._bus_sub_id)
+            self._bus_sub_id = None
+        self.home_page.orb.stop_animation()
         self.workers.shutdown()
         if self._on_close is not None:
             self._on_close()

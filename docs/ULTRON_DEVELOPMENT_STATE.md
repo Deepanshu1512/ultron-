@@ -1,7 +1,8 @@
 # ULTRON Development State
 
-Last updated: 2026-12-13  
-Active Phase: **Phase 1 — Foundation**  
+Last updated: 2026-12-21  
+Active Phase: **Evolution Phase 3 — Streaming Chat, Native Neural Orb, Dual Themes & Desktop UI v2 (Completed)**  
+Next Phase: **Evolution Phase 4 — Autonomous Task Planning & Bounded Execution**  
 Primary Platform: Windows 11 · Python 3.12 · 16 GB RAM · Local Ollama (`qwen2.5-coder:3b`)
 
 ---
@@ -143,15 +144,43 @@ interface/desktop_ui/
   - `7894a08` — `feat(core): complete CLI, persistent memory, voice, automation, and permissions`
   - `f14e1b8` — `chore: configure .gitignore, untrack generated artifacts, and add .env.example`
   - `03e7883` — `Add files via upload` (preserved upstream history)
-- **Last Verified Test Results**: `138 passed, 0 failed` (`pytest -p no:cacheprovider -q --tb=short` with `QT_QPA_PLATFORM=offscreen`)
+- **Last Verified Test Results**: `169 passed, 0 failed` (`pytest -p no:cacheprovider -q --tb=short` with `QT_QPA_PLATFORM=offscreen`, 0 deprecation warnings)
 - **Implemented Milestones**:
   - Milestones 1–5: Core Orchestrator, LLM Manager (`httpx`), Interactive Terminal, Persistent SQLite Memory, Local-First Voice Intelligence
   - Milestones 6 / 6.1 / 6.2 + Hotfix: Screen/Mouse/Keyboard/App/File Automation, Natural-Language Routing, Persistent Permission Store, One-Time Target Validation & Normalization
   - Desktop UI Phase 1 — Foundation: Repository Audit, Architecture Docs, PySide6 Dark Theme, Worker Coordinator, `DesktopBackendService`, and 9 Navigation Views
+  - **Architectural Investigation (2026-12-21)**: Produced `docs/CURRENT_ARCHITECTURE.md`, `docs/OPENULTRON_ANALYSIS.md`, `docs/GAP_ANALYSIS.md`, `docs/MASTER_ROADMAP.md`, and `docs/ARCHITECTURE_PROPOSAL.md` with approved decisions recorded
+  - **Evolution Phase 0 — Core Hardening & Security Fixes (Completed, 2026-12-21)**: Redaction, `RuntimeEventBus`, composite `PermissionStore` PK migration + WAL, fail-closed `ExecutionEngine`, thread safety (`RLock`), UTC timestamps, `ScreenshotCache`
+  - **Evolution Phase 1 — Hybrid AI Intelligence Engine (Completed, 2026-12-21)**: `OpenRouterProvider`, `GeminiProvider`, `OllamaProvider`, loopback `OmniRouteProvider`, unified `ProviderRouter` (policies, circuit breaker, cooldown, outbound redaction, pre-token streaming failover, provenance & telemetry), CLI/Desktop integration
+  - **Evolution Phase 2 — Permission-First Multi-Layer Memory v2 (Completed, 2026-12-21)**:
+    - Upgraded `memory/database.py` to idempotent SQLite schema v2: `schema_version`, enriched `memories` (`layer`, `project_id`, `content_hash`, `access_count`, `last_accessed_at`, `expires_at`), SQLite **FTS5** virtual table `memories_fts` with insert/update/delete sync triggers + automatic rebuild on migration, plus `preferences`, `projects`, `tasks_history`, `episodes`, `memory_embeddings`, `memory_rejections` (SHA-256 hash only!), and `memory_audit_log`
+    - Extended `memory/long_term.py` with `MemoryLayer` enum (`long_term`, `episodic`, `semantic`, `preference`, `project`), `validate_layer()`, and backward-compatible `MemoryRecord` fields
+    - Created `memory/approval.py`: conservative `MemoryCandidateEvaluator` (ignores casual chat, questions, slash commands, secrets), `MemoryApprovalManager` (transient RAM-only pending queue, duplicate check, rejection-hash check, explicit `approve()` / `deny()`, never persists raw denied text, emits `EventKind.MEMORY_EVENT`, writes redacted `memory_audit_log`)
+    - Created `memory/retriever.py`: `HybridMemoryRetriever` with `{content tags}`-scoped FTS5 BM25 query (operator-injection safe), LIKE fallback, recency decay, importance, project boost, optional cosine vector similarity, `access_count` updates, and strictly budgeted `MemoryContextBundle` with provenance IDs
+    - Updated `memory/memory_manager.py` with duplicate detection (exact SHA-256 + token Jaccard ≥ 0.85), rejection tracking, structured preferences, episodic sync, embedding storage, and redacted memory audit history
+    - Wired permission-first proposal step into `core/orchestrator.py` (never auto-saves conversations to permanent memory; attaches `memory_proposal` payload for explicit approval)
+    - Extended `interface/terminal.py` (`/memory pending|approve|deny|edit|audit` + subtle post-reply approval prompt) and `interface/desktop_ui/backend.py` (thread-safe approval/audit/search helpers)
+    - Added `tests/test_memory_v2_approval.py` (6 comprehensive tests); fixed FTS5 category-column bleed discovered by `test_memory.py::test_search_relevance_and_like_wildcard_safety`
+    - Verified CLI & Desktop smoke checks with isolated temp DB/log; production `ultron.db` untouched
+  - **Evolution Phase 3 — Streaming Chat, Native Neural Orb, Dual Themes & Desktop UI v2 (Completed, 2026-12-21)**:
+    - Upgraded `interface/desktop_ui/theme.py` with live-switchable **Steel Cyan** (default `#090C10`/`#38BDF8`) and **Crimson Core** (`#0A0607`/`#EF4444`) themes
+    - Created `interface/desktop_ui/orb_widget.py` — native PySide6 `QPainter` procedural `NeuralOrbWidget` (lattice nodes, breathing core, counter-rotating tool/thinking rings, listening/speaking ripples, pauses automatically when hidden, zero `QtWebEngine`/Node/JS)
+    - Extended `interface/desktop_ui/workers.py` with cooperatively cancellable `StreamWorker` + `WorkerCoordinator.submit_stream()`
+    - Extended `interface/desktop_ui/backend.py` with `stream_chat_message()`, `get_provider_telemetry()`, `set_routing_policy()`, explicit `add_memory_explicit()` / `update_memory_explicit()` / `delete_memory_explicit()`, and `event_bus` property
+    - Upgraded `interface/desktop_ui/views.py` (`HomePage` neural orb hero + provider circuit/telemetry card + theme toggle; `ChatPage` live streaming + Stop button + explicit provider/fallback/redacted badge + inline permission-first memory approval banner; `MemoryPage` FTS5 search + pending approval queue + add/edit/delete w/ confirmation + audit table; `SettingsPage` live theme switcher + routing policy selector, zero secrets shown)
+    - Upgraded `interface/desktop_ui/main_window.py` to bridge `RuntimeEventBus` → `NeuralOrbWidget` safely onto the Qt main thread, support live `switch_theme()`/`toggle_theme()`, clean orb timer/sub teardown, and reconciled sidebar phase badges (`Mission Control P4`, `Voice Center P5`, `Visual Intelligence P6`)
+    - Added `tests/test_desktop_ui_v2.py` (4 headless Qt tests covering dual themes, orb event sync & render, streaming fallback badge + inline memory approval, Stop cancellation, Memory Center CRUD/deny/FTS5 search, and live Settings policy switch)
+    - Verified CLI & Desktop smoke checks against isolated temp DB/log; production `ultron.db` untouched
+- **Approved Roadmap Decisions (2026-12-21)**:
+  - **AI Providers (Phase 1)**: OpenRouter (primary cloud), Gemini API (additional cloud), Ollama (local & fallback), optional OmniRoute loopback (`127.0.0.1:20128`)
+  - **UI Themes & Orb (Phase 3)**: Steel Cyan (default) + Crimson Core theme toggle; native PySide6 `QPainter` animated neural orb
+  - **Voice TTS (Phase 5)**: Local offline neural TTS (Kokoro or Piper), Windows SAPI5 fallback, optional Edge Neural TTS
+  - **Vision (Phase 6)**: Lightweight local VLM + optional consent-gated cloud VLM fallback; camera/screen strictly permission-controlled
 - **Pending Work**:
-  - Desktop UI Phase 2 (Streaming Chat, Stop Generation, Memory CRUD)
-  - Desktop UI Phase 3 (Voice Controls)
-  - Desktop UI Phase 4 (Computer Control & Permission Management UI)
-  - Desktop UI Phase 5–7 (Visual Intelligence, Observational Behaviour, Multi-Agent Mission Control)
+  - Evolution Phase 4 — Bounded Task Planner & Autonomous Execution (`PlanExecutor`)
+  - Evolution Phase 5 — Voice Intelligence v2 (Kokoro/Piper, Wake Word, Voice ID, Barge-In, Continuous Mode)
+  - Evolution Phase 6 — Vision & Environmental Awareness (Local/Cloud VLM, Opt-in Camera)
+  - Evolution Phase 7 — Advanced PC Automation & Extensible Tool Registry
+  - Evolution Phase 8 — Personality, Mini-HUD, Docs & Packaging
 
 

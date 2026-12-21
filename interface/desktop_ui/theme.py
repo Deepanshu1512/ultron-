@@ -6,30 +6,87 @@ from PySide6.QtCore import QEasingCurve, QPropertyAnimation
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QApplication, QGraphicsOpacityEffect, QWidget
 
-PALETTE = {
-    "bg_window": "#090C10",
-    "bg_sidebar": "#0D1117",
-    "bg_surface": "#121720",
-    "bg_card": "#161C26",
-    "bg_elevated": "#1C2432",
-    "bg_input": "#0E131B",
-    "border_subtle": "#222C3A",
-    "border_strong": "#2E3B4E",
-    "text_primary": "#E6EDF5",
-    "text_secondary": "#94A3B8",
-    "text_muted": "#64748B",
-    "accent": "#38BDF8",
-    "accent_hover": "#0EA5E9",
-    "accent_dim": "#10283A",
-    "ok_fg": "#34D399",
-    "ok_bg": "#0F2922",
-    "warn_fg": "#FBBF24",
-    "warn_bg": "#2B2210",
-    "error_fg": "#F87171",
-    "error_bg": "#2F1619",
-    "planned_fg": "#93C5FD",
-    "planned_bg": "#152236",
+THEMES = {
+    "steel_cyan": {
+        "label": "Steel Cyan",
+        "bg_window": "#090C10",
+        "bg_sidebar": "#0D1117",
+        "bg_surface": "#121720",
+        "bg_card": "#161C26",
+        "bg_elevated": "#1C2432",
+        "bg_input": "#0E131B",
+        "border_subtle": "#222C3A",
+        "border_strong": "#2E3B4E",
+        "text_primary": "#E6EDF5",
+        "text_secondary": "#94A3B8",
+        "text_muted": "#64748B",
+        "accent": "#38BDF8",
+        "accent_hover": "#0EA5E9",
+        "accent_dim": "#10283A",
+        "orb_core": "#7DD3FC",
+        "orb_glow": "#0EA5E9",
+        "orb_ring": "#38BDF8",
+        "orb_wake": "#FBBF24",
+        "ok_fg": "#34D399",
+        "ok_bg": "#0F2922",
+        "warn_fg": "#FBBF24",
+        "warn_bg": "#2B2210",
+        "error_fg": "#F87171",
+        "error_bg": "#2F1619",
+        "planned_fg": "#93C5FD",
+        "planned_bg": "#152236",
+    },
+    "crimson_core": {
+        "label": "Crimson Core",
+        "bg_window": "#0A0607",
+        "bg_sidebar": "#10090B",
+        "bg_surface": "#160D10",
+        "bg_card": "#1C1014",
+        "bg_elevated": "#26151A",
+        "bg_input": "#0F080A",
+        "border_subtle": "#331A20",
+        "border_strong": "#4A232C",
+        "text_primary": "#F5ECEE",
+        "text_secondary": "#C4A3AA",
+        "text_muted": "#8A656E",
+        "accent": "#EF4444",
+        "accent_hover": "#DC2626",
+        "accent_dim": "#361115",
+        "orb_core": "#FDE68A",
+        "orb_glow": "#DC2626",
+        "orb_ring": "#F87171",
+        "orb_wake": "#F59E0B",
+        "ok_fg": "#34D399",
+        "ok_bg": "#0F2922",
+        "warn_fg": "#FBBF24",
+        "warn_bg": "#2B2210",
+        "error_fg": "#FCA5A5",
+        "error_bg": "#3A1418",
+        "planned_fg": "#FDBA74",
+        "planned_bg": "#2C1810",
+    },
 }
+
+DEFAULT_THEME = "steel_cyan"
+_active_theme = DEFAULT_THEME
+
+PALETTE = {k: v for k, v in THEMES[DEFAULT_THEME].items() if k != "label"}
+
+
+def current_theme_name() -> str:
+    """Return active theme identifier (``steel_cyan`` or ``crimson_core``)."""
+    return _active_theme
+
+
+def list_themes() -> list[tuple[str, str]]:
+    """Return available ``(theme_id, display_label)`` pairs."""
+    return [(tid, str(spec["label"])) for tid, spec in THEMES.items()]
+
+
+def get_theme_label(theme_name: str | None = None) -> str:
+    tid = theme_name or _active_theme
+    spec = THEMES.get(tid, THEMES[DEFAULT_THEME])
+    return str(spec["label"])
 
 
 def build_stylesheet() -> str:
@@ -230,8 +287,16 @@ def build_stylesheet() -> str:
     """
 
 
-def apply_theme(app: QApplication) -> None:
-    """Apply dark Qt palette, base font, and stylesheet to *app*."""
+def apply_theme(app: QApplication, theme_name: str = DEFAULT_THEME) -> str:
+    """Apply dark Qt palette, base font, and stylesheet to *app* for *theme_name*."""
+    global _active_theme
+    resolved = theme_name if theme_name in THEMES else DEFAULT_THEME
+    _active_theme = resolved
+    spec = THEMES[resolved]
+    for key, val in spec.items():
+        if key != "label":
+            PALETTE[key] = val
+
     palette = QPalette()
     palette.setColor(QPalette.ColorRole.Window, QColor(PALETTE["bg_window"]))
     palette.setColor(QPalette.ColorRole.WindowText, QColor(PALETTE["text_primary"]))
@@ -245,6 +310,7 @@ def apply_theme(app: QApplication) -> None:
     app.setPalette(palette)
     app.setFont(QFont("Segoe UI", 10))
     app.setStyleSheet(build_stylesheet())
+    return resolved
 
 
 def fade_widget_in(widget: QWidget, *, duration_ms: int = 140) -> None:

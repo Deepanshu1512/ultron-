@@ -9,7 +9,9 @@ from typing import Optional
 from PySide6.QtWidgets import QApplication
 
 from brain.llm_manager import LLMManager
+from brain.router import ProviderRouter, build_provider_router
 from config.settings import Settings
+from core.events import RuntimeEventBus
 from core.logger import configure_logger
 from core.orchestrator import Orchestrator
 from interface.desktop_ui.backend import DesktopBackendService
@@ -42,6 +44,11 @@ class DesktopSession:
         if callable(close_voice):
             close_voice()
 
+        router = getattr(self.orchestrator, "provider_router", None)
+        close_router = getattr(router, "close", None)
+        if callable(close_router):
+            close_router()
+
         llm = getattr(self.orchestrator, "llm_manager", None)
         close_llm = getattr(llm, "close", None)
         if callable(close_llm):
@@ -66,6 +73,7 @@ def build_desktop_application(
     orchestrator: Optional[Orchestrator] = None,
     memory_manager: Optional[MemoryManager] = None,
     voice_manager: Optional[VoiceConversationManager] = None,
+    provider_router: Optional[ProviderRouter] = None,
     qapp: Optional[QApplication] = None,
     auto_refresh: bool = True,
 ) -> DesktopSession:
@@ -79,12 +87,18 @@ def build_desktop_application(
     apply_theme(app)
 
     if orchestrator is None:
+        event_bus = RuntimeEventBus()
         manager = llm_manager or LLMManager(config=Orchestrator._llm_config(active_settings))
+        active_router = provider_router
+        if active_router is None and llm_manager is None:
+            active_router = build_provider_router(active_settings, manager, event_bus=event_bus)
         mem_manager = memory_manager or MemoryManager(db_path=active_settings.db_path)
         orchestrator = Orchestrator(
             settings=active_settings,
             llm_manager=manager,
             memory_manager=mem_manager,
+            event_bus=event_bus,
+            provider_router=active_router,
         )
 
     backend = DesktopBackendService(

@@ -10,7 +10,9 @@ import uuid
 from typing import Callable, List, Optional
 
 from brain.llm_manager import LLMError, LLMManager
+from brain.router import ProviderRouter, build_provider_router
 from config.settings import Settings
+from core.events import RuntimeEventBus
 from core.logger import configure_logger
 from core.orchestrator import Orchestrator
 from core.permissions import (
@@ -44,12 +46,17 @@ Commands:
 
 MEMORY_HELP_TEXT = """\
 Memory commands:
-  /memory                 Show memory commands
-  /memory list            Display saved memories
-  /memory search <query>  Search saved memories
-  /memory add <text>      Save a persistent memory
-  /memory delete <id>     Delete a specific memory
-  /memory clear           Clear all persistent memories
+  /memory                    Show memory commands
+  /memory list [category]    Display saved memories
+  /memory search <query>     Search saved memories (FTS5 hybrid)
+  /memory add <text>         Explicitly save a persistent memory
+  /memory edit <id> <text>   Edit an existing saved memory
+  /memory delete <id>        Delete a specific memory
+  /memory clear              Clear all persistent memories
+  /memory pending            Show pending memory approval requests
+  /memory approve <id>       Approve and permanently save a proposal
+  /memory deny <id>          Deny and discard a proposal (won't re-ask)
+  /memory audit [limit]      Show memory audit history
 """
 
 VOICE_HELP_TEXT = """\
@@ -716,6 +723,80 @@ class TerminalSession:
                 self.write(f"Saved memory [{record.id}].")
                 return
 
+            if subcommand == "edit":
+                edit_parts = argument.split(None, 1)
+                if len(edit_parts) < 2:
+                    self.write("Usage: /memory edit <id> <new text>")
+                    return
+                if not self._memory_allowed(Action.WRITE_MEMORY):
+                    self.write(_MEMORY_PERMISSION_ERROR)
+                    return
+                updated = memory_mgr.update_memory(edit_parts[0], content=edit_parts[1])
+                self.write(f"Updated memory [{updated.id}].")
+                return
+
+            if subcommand == "pending":
+                approval_mgr = getattr(memory_mgr, "approval_manager", None)
+                pending = approval_mgr.list_pending() if approval_mgr is not None else []
+                if not pending:
+                    self.write("No pending memory approval requests.")
+                    return
+                for prop in pending:
+                    self.write(
+                        f"[{prop.proposal_id}] ({prop.category}/{prop.layer}, importance={prop.importance:.2f}) {prop.content}"
+                    )
+                return
+
+            if subcommand == "approve":
+                if not argument:
+                    self.write("Usage: /memory approve <proposal_id>")
+                    return
+                if not self._memory_allowed(Action.WRITE_MEMORY):
+                    self.write(_MEMORY_PERMISSION_ERROR)
+                    return
+                approval_mgr = getattr(memory_mgr, "approval_manager", None)
+                if approval_mgr is None:
+                    self.write(_MEMORY_OPERATION_ERROR)
+                    return
+                record = approval_mgr.approve(argument)
+                self.write(f"Approved and saved memory [{record.id}].")
+                return
+
+            if subcommand == "deny":
+                if not argument:
+                    self.write("Usage: /memory deny <proposal_id>")
+                    return
+                approval_mgr = getattr(memory_mgr, "approval_manager", None)
+                if approval_mgr is None:
+                    self.write(_MEMORY_OPERATION_ERROR)
+                    return
+                if approval_mgr.deny(argument):
+                    self.write(f"Denied and discarded proposal [{argument}]. ULTRON will not ask about it again.")
+                else:
+                    self.write(f"Memory proposal '{argument}' not found.")
+                return
+
+            if subcommand == "audit":
+                if not self._memory_allowed(Action.READ_MEMORY):
+                    self.write(_MEMORY_PERMISSION_ERROR)
+                    return
+                limit = 20
+                if argument:
+                    try:
+                        limit = int(argument)
+                    except ValueError:
+                        self.write("Usage: /memory audit [limit]")
+                        return
+                events = memory_mgr.get_audit_log(limit=limit)
+                if not events:
+                    self.write("No memory audit events recorded.")
+                    return
+                for ev in events:
+                    self.write(
+                        f"{ev['timestamp']} | {ev['event_type']} | {ev['outcome']} | id={ev['memory_id'] or '-'} | {ev['detail']}"
+                    )
+                return
+
             if subcommand == "delete":
                 if not argument:
                     self.write("Usage: /memory delete <id>")
@@ -771,6 +852,13 @@ class TerminalSession:
             self.write(f"ULTRON: {_UNUSABLE_RESPONSE}")
             return
         self.write(f"ULTRON: {response}")
+        proposal = result.get("memory_proposal") if isinstance(result, dict) else None
+        if isinstance(proposal, dict) and proposal.get("proposal_id"):
+            self.write(
+                f"Memory suggestion [{proposal['proposal_id']}] ({proposal.get('category', 'general')}/"
+                f"{proposal.get('layer', 'long_term')}): \"{proposal.get('content', '')}\" "
+                f"— Approve with /memory approve {proposal['proposal_id']} or deny with /memory deny {proposal['proposal_id']}."
+            )
 
     def write_banner(self) -> None:
         name = self.settings.app_name if self.settings is not None else "ULTRON"
@@ -800,6 +888,15 @@ class TerminalSession:
             lines.append("Model status: unknown")
             return lines
         lines.append("Model status: installed" if installed else "Model status: not installed")
+        router = getattr(self.orchestrator, "provider_router", None)
+        if router is not None:
+            lines.append(f"Routing policy: {router.policy.value}")
+            snap = router.get_health_snapshot()
+            for entry in snap:
+                locality = "local" if entry.is_local else "cloud"
+                lines.append(
+                    f"Provider [{entry.provider}] ({locality}): model={entry.model}, circuit={entry.circuit_state}"
+                )
         return lines
 
     def write(self, text: str) -> None:
@@ -836,6 +933,10 @@ class TerminalSession:
         close_voice = getattr(self.voice_manager, "close", None)
         if callable(close_voice):
             close_voice()
+        router = getattr(self.orchestrator, "provider_router", None)
+        close_router = getattr(router, "close", None)
+        if callable(close_router):
+            close_router()
         llm = getattr(self.orchestrator, "llm_manager", None)
         close_llm = getattr(llm, "close", None)
         if callable(close_llm):
@@ -856,6 +957,7 @@ def build_application(
     orchestrator: Optional[Orchestrator] = None,
     memory_manager: Optional[MemoryManager] = None,
     voice_manager: Optional[VoiceConversationManager] = None,
+    provider_router: Optional[ProviderRouter] = None,
     reader: Optional[Reader] = None,
     writer: Optional[Writer] = None,
 ) -> TerminalSession:
@@ -866,12 +968,18 @@ def build_application(
     active_settings = settings or Settings()
     configure_logger(active_settings)
     if orchestrator is None:
+        event_bus = RuntimeEventBus()
         manager = llm_manager or LLMManager(config=Orchestrator._llm_config(active_settings))
+        active_router = provider_router
+        if active_router is None and llm_manager is None:
+            active_router = build_provider_router(active_settings, manager, event_bus=event_bus)
         mem_manager = memory_manager or MemoryManager(db_path=active_settings.db_path)
         orchestrator = Orchestrator(
             settings=active_settings,
             llm_manager=manager,
             memory_manager=mem_manager,
+            event_bus=event_bus,
+            provider_router=active_router,
         )
     return TerminalSession(
         orchestrator,

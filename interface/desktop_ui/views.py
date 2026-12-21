@@ -9,12 +9,15 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -25,15 +28,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.events import RuntimePhase
 from interface.desktop_ui.backend import (
     DesktopBackendService,
     HomeSnapshot,
     MemorySnapshot,
     PermissionsSnapshot,
 )
-from interface.desktop_ui.theme import PALETTE
+from interface.desktop_ui.orb_widget import NeuralOrbWidget
+from interface.desktop_ui.theme import PALETTE, current_theme_name, list_themes
 from interface.desktop_ui.widgets import MetricTile, PlannedBanner, SectionCard, StatusBadge
-from interface.desktop_ui.workers import WorkerCoordinator
+from interface.desktop_ui.workers import StreamWorker, WorkerCoordinator
 
 
 def _make_readonly_table(headers: Sequence[str]) -> QTableWidget:
@@ -135,6 +140,7 @@ class HomePage(BaseSectionPage):
 
     navigate_requested = Signal(str)
     status_updated = Signal(object)
+    theme_toggle_requested = Signal()
 
     def __init__(
         self,
@@ -144,7 +150,7 @@ class HomePage(BaseSectionPage):
     ) -> None:
         super().__init__(
             "Command Center",
-            "Local system telemetry, active intelligence state, and verified task activity.",
+            "Live neural state, hybrid provider telemetry, host metrics, and verified task activity.",
             backend,
             workers,
             parent,
@@ -152,11 +158,47 @@ class HomePage(BaseSectionPage):
         self._refreshing = False
 
         self.conn_badge = StatusBadge("Not Checked", tone="neutral")
+        self.theme_toggle_btn = QPushButton("Switch Theme")
+        self.theme_toggle_btn.clicked.connect(self.theme_toggle_requested.emit)
         self.refresh_btn = QPushButton("Refresh Telemetry")
         self.refresh_btn.setObjectName("PrimaryButton")
         self.refresh_btn.clicked.connect(self.refresh)
         self.header_actions.addWidget(self.conn_badge)
+        self.header_actions.addWidget(self.theme_toggle_btn)
         self.header_actions.addWidget(self.refresh_btn)
+
+        # Neural Orb Hero + Provider Telemetry Card
+        hero_card = SectionCard("Neural Core", "Real-time procedural state driven by RuntimeEventBus.")
+        hero_row = QHBoxLayout()
+        hero_row.setSpacing(18)
+
+        orb_col = QVBoxLayout()
+        orb_col.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.orb = NeuralOrbWidget(size=148)
+        self.orb_phase_badge = StatusBadge("STANDBY", tone="accent")
+        orb_col.addWidget(self.orb, 0, Qt.AlignmentFlag.AlignCenter)
+        orb_col.addWidget(self.orb_phase_badge, 0, Qt.AlignmentFlag.AlignCenter)
+        hero_row.addLayout(orb_col)
+
+        provider_col = QVBoxLayout()
+        provider_col.setSpacing(8)
+        self.provider_summary_label = QLabel("Routing policy: loading...")
+        self.provider_summary_label.setObjectName("SectionHeading")
+        self.provider_summary_label.setWordWrap(True)
+        provider_col.addWidget(self.provider_summary_label)
+
+        self.provider_table = _make_readonly_table(["Provider", "Locality", "Model", "Circuit", "Latency"])
+        self.provider_table.setMinimumHeight(110)
+        provider_col.addWidget(self.provider_table, 1)
+
+        self.telemetry_label = QLabel("Calls: 0 · Local: 0 · Cloud: 0 · Fallbacks: 0 · Redacted: 0 · Cost: $0.0000")
+        self.telemetry_label.setObjectName("MutedText")
+        self.telemetry_label.setWordWrap(True)
+        provider_col.addWidget(self.telemetry_label)
+
+        hero_row.addLayout(provider_col, 1)
+        hero_card.body_layout.addLayout(hero_row)
+        self.body_layout.addWidget(hero_card)
 
         # Metric Grid (4 tiles)
         grid = QGridLayout()
@@ -291,7 +333,40 @@ class HomePage(BaseSectionPage):
             for ev in snap.recent_audit
         ]
         _fill_table(self.audit_table, audit_rows, empty_text="No permission audit events recorded yet.")
+
+        tel = self.backend.get_provider_telemetry()
+        self.provider_summary_label.setText(
+            f"Routing Policy: {tel['policy']}  ·  Active Providers: {len(tel['providers']) or 1}"
+        )
+        prov_rows = [
+            (
+                p["provider"],
+                "local" if p["is_local"] else "cloud",
+                p["model"],
+                p["circuit_state"],
+                f"{p['latency_ms']:.0f} ms" if isinstance(p.get("latency_ms"), (int, float)) else "—",
+            )
+            for p in tel["providers"]
+        ]
+        _fill_table(self.provider_table, prov_rows, empty_text="Local Ollama direct mode (no router attached).")
+        ttft = f"{tel['last_ttft_ms']:.0f} ms" if isinstance(tel.get("last_ttft_ms"), (int, float)) else "—"
+        self.telemetry_label.setText(
+            f"Calls: {tel['total_calls']} · Local: {tel['local_calls']} · Cloud: {tel['cloud_calls']} · "
+            f"Fallbacks: {tel['fallback_count']} · Redacted: {tel['redacted_calls']} · "
+            f"TTFT: {ttft} · Cloud Est.: ${tel['estimated_cloud_cost_usd']:.4f}"
+        )
         self.feedback_label.setText(f"Updated · Server {snap.server_url}")
+
+    def set_orb_phase(self, phase: RuntimePhase | str) -> None:
+        self.orb.set_phase(phase)
+        tone = "accent"
+        if self.orb.current_phase == RuntimePhase.ERROR:
+            tone = "error"
+        elif self.orb.current_phase == RuntimePhase.WAKE_WORD:
+            tone = "warn"
+        elif self.orb.current_phase == RuntimePhase.TOOL_RUNNING:
+            tone = "ok"
+        self.orb_phase_badge.set_state(self.orb.phase_label, tone=tone)
 
     def _check_connection_only(self) -> None:
         self.btn_check_conn.setEnabled(False)
@@ -322,7 +397,7 @@ class HomePage(BaseSectionPage):
 # B. CHAT INTERFACE
 # ======================================================================
 class ChatPage(BaseSectionPage):
-    """Foundational chat panel wired to Orchestrator.process_input() off the UI thread."""
+    """Streaming chat interface wired to Orchestrator with inline permission-first memory approval."""
 
     turn_completed = Signal()
 
@@ -334,24 +409,52 @@ class ChatPage(BaseSectionPage):
     ) -> None:
         super().__init__(
             "Chat Interface",
-            "Direct conversation through Orchestrator (persistent memory retrieval + controlled intents).",
+            "Live token streaming with explicit provider provenance and permission-first memory proposals.",
             backend,
             workers,
             parent,
         )
         self._busy = False
+        self._active_worker: Optional[StreamWorker] = None
+        self._streaming_index: Optional[int] = None
         self._messages: List[Dict[str, str]] = []
+        self._pending_proposal: Optional[Dict[str, Any]] = None
 
-        self.phase_badge = StatusBadge("Phase 1 · Sync Turns", tone="accent")
+        self.provider_badge = StatusBadge("Provider: Ready", tone="neutral")
+        self.phase_badge = StatusBadge("Phase 3 · Streaming", tone="accent")
+        self.header_actions.addWidget(self.provider_badge)
         self.header_actions.addWidget(self.phase_badge)
 
         self.transcript = QTextEdit()
         self.transcript.setReadOnly(True)
-        self.transcript.setMinimumHeight(340)
+        self.transcript.setMinimumHeight(320)
         self.transcript.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.body_layout.addWidget(self.transcript, 1)
 
-        self.status_line = QLabel("Ready. Messages go through Orchestrator.process_input().")
+        # Inline Permission-First Memory Approval banner (hidden unless a proposal exists)
+        self.memory_approval_card = QFrame()
+        self.memory_approval_card.setObjectName("PlannedBanner")
+        mem_row = QHBoxLayout(self.memory_approval_card)
+        mem_row.setContentsMargins(12, 10, 12, 10)
+        mem_row.setSpacing(10)
+        self.memory_approval_label = QLabel("")
+        self.memory_approval_label.setObjectName("MutedText")
+        self.memory_approval_label.setWordWrap(True)
+        mem_row.addWidget(self.memory_approval_label, 1)
+
+        self.approve_mem_btn = QPushButton("Save Memory")
+        self.approve_mem_btn.setObjectName("PrimaryButton")
+        self.approve_mem_btn.clicked.connect(self._approve_pending_memory)
+        mem_row.addWidget(self.approve_mem_btn)
+
+        self.deny_mem_btn = QPushButton("Don't Save")
+        self.deny_mem_btn.clicked.connect(self._deny_pending_memory)
+        mem_row.addWidget(self.deny_mem_btn)
+
+        self.memory_approval_card.setVisible(False)
+        self.body_layout.addWidget(self.memory_approval_card)
+
+        self.status_line = QLabel("Ready. Messages stream through Orchestrator with explicit provider tracking.")
         self.status_line.setObjectName("MutedText")
         self.status_line.setWordWrap(True)
         self.body_layout.addWidget(self.status_line)
@@ -368,14 +471,14 @@ class ChatPage(BaseSectionPage):
         self.send_btn.clicked.connect(self.send_current_input)
         composer.addWidget(self.send_btn)
 
-        self.stop_btn = QPushButton("Stop (Phase 2)")
+        self.stop_btn = QPushButton("Stop")
         self.stop_btn.setEnabled(False)
-        self.stop_btn.setToolTip("Token streaming and cancellation will be added in Phase 2.")
+        self.stop_btn.clicked.connect(self.stop_generation)
         composer.addWidget(self.stop_btn)
 
-        self.voice_btn = QPushButton("Voice (Phase 3)")
+        self.voice_btn = QPushButton("Voice (Phase 5)")
         self.voice_btn.setEnabled(False)
-        self.voice_btn.setToolTip("Voice UI controls will be connected in Phase 3.")
+        self.voice_btn.setToolTip("Voice UI controls will be connected in Phase 5.")
         composer.addWidget(self.voice_btn)
 
         self.reset_btn = QPushButton("Reset Context")
@@ -390,6 +493,9 @@ class ChatPage(BaseSectionPage):
         if msgs and not self._messages:
             self._messages = msgs
             self._render_transcript()
+        pending = self.backend.get_pending_memory_proposals()
+        if pending and self._pending_proposal is None:
+            self._show_memory_proposal(pending[0])
 
     def send_current_input(self) -> None:
         text = self.input_box.text().strip()
@@ -399,56 +505,148 @@ class ChatPage(BaseSectionPage):
         self.input_box.clear()
         self.input_box.setEnabled(False)
         self.send_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
         self.reset_btn.setEnabled(False)
         self._messages.append({"role": "user", "content": text})
+        self._streaming_index = None
         self._render_transcript()
         self.status_line.setText("ULTRON is thinking...")
 
-        self.workers.submit(
-            self.backend.send_chat_message,
-            text,
+        self._active_worker = self.workers.submit_stream(
+            lambda is_cancelled: self.backend.stream_chat_message(text, is_cancelled=is_cancelled),
+            on_chunk=self._on_stream_chunk,
             on_success=self._on_reply,
             on_error=self._on_error,
             on_done=self._on_done,
         )
 
-    def _on_reply(self, outcome: Dict[str, Any]) -> None:
-        if "error" in outcome:
-            reply_text = f"Error: {outcome['error']}"
-            self._messages.append({"role": "error", "content": reply_text})
-            self.status_line.setText(str(outcome["error"]))
+    def stop_generation(self) -> None:
+        if self._active_worker is not None:
+            self._active_worker.cancel()
+        self.stop_btn.setEnabled(False)
+        self.status_line.setText("Generation stopped by user.")
+
+    def _on_stream_chunk(self, chunk: Dict[str, Any]) -> None:
+        if not isinstance(chunk, dict):
+            return
+        delta = str(chunk.get("delta") or "")
+        provider = chunk.get("provider")
+        model = chunk.get("model")
+        if provider:
+            fb = chunk.get("fallback_from")
+            red = " · Redacted" if chunk.get("redacted") else ""
+            label = f"{provider} ({model})" if model else str(provider)
+            if fb:
+                label = f"{label} ← {fb}"
+            self.provider_badge.set_state(label + red, tone="warn" if fb else "ok")
+
+        if not delta:
+            return
+        if self._streaming_index is None:
+            self._messages.append({"role": "assistant", "content": delta})
+            self._streaming_index = len(self._messages) - 1
+        else:
+            self._messages[self._streaming_index]["content"] += delta
+        self._render_transcript()
+        self.status_line.setText("Streaming response...")
+
+    def _on_reply(self, outcome: Optional[Dict[str, Any]]) -> None:
+        if outcome is None:
+            self.turn_completed.emit()
+            return
+        if outcome.get("type") == "error" or "error" in outcome:
+            err_msg = str(outcome.get("error") or "Request failed.")
+            if self._streaming_index is not None:
+                self._messages[self._streaming_index] = {"role": "error", "content": f"Error: {err_msg}"}
+            else:
+                self._messages.append({"role": "error", "content": f"Error: {err_msg}"})
+            self.status_line.setText(err_msg)
         else:
             result = outcome.get("result") if isinstance(outcome, dict) else None
             response = result.get("response") if isinstance(result, dict) else None
             if not isinstance(response, str) or not response.strip():
                 msg = "The language model returned an unusable response."
-                self._messages.append({"role": "error", "content": msg})
+                if self._streaming_index is not None:
+                    self._messages[self._streaming_index] = {"role": "error", "content": msg}
+                else:
+                    self._messages.append({"role": "error", "content": msg})
                 self.status_line.setText(msg)
             else:
-                self._messages.append({"role": "assistant", "content": response})
+                if self._streaming_index is not None:
+                    self._messages[self._streaming_index]["content"] = response
+                else:
+                    self._messages.append({"role": "assistant", "content": response})
+                meta = result.get("provider_meta") if isinstance(result, dict) else None
+                if isinstance(meta, dict) and meta.get("provider"):
+                    fb = meta.get("fallback_from")
+                    red = " · Redacted" if meta.get("redacted") else ""
+                    label = f"{meta['provider']} ({meta.get('model', '')})" if meta.get("model") else str(meta["provider"])
+                    if fb:
+                        label = f"{label} ← {fb}"
+                    self.provider_badge.set_state(label + red, tone="warn" if fb else "ok")
                 self.status_line.setText(f"Completed task {str(outcome.get('task_id', ''))[:8]}.")
+                proposal = result.get("memory_proposal") if isinstance(result, dict) else None
+                if isinstance(proposal, dict) and proposal.get("proposal_id"):
+                    self._show_memory_proposal(proposal)
+        self._streaming_index = None
         self._render_transcript()
         self.turn_completed.emit()
 
     def _on_error(self, message: str) -> None:
         self._messages.append({"role": "error", "content": f"Request failed: {message}"})
+        self._streaming_index = None
         self._render_transcript()
         self.status_line.setText(f"Request failed: {message}")
 
     def _on_done(self) -> None:
         self._busy = False
+        self._active_worker = None
         self.input_box.setEnabled(True)
         self.send_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
         self.reset_btn.setEnabled(True)
         self.input_box.setFocus()
+
+    def _show_memory_proposal(self, proposal: Dict[str, Any]) -> None:
+        self._pending_proposal = proposal
+        self.memory_approval_label.setText(
+            f"Memory suggestion ({proposal.get('category', 'general')}/{proposal.get('layer', 'long_term')}): "
+            f"\"{proposal.get('content', '')}\" — Save to permanent memory?"
+        )
+        self.memory_approval_card.setVisible(True)
+
+    def _approve_pending_memory(self) -> None:
+        if not self._pending_proposal:
+            return
+        pid = str(self._pending_proposal.get("proposal_id", ""))
+        res = self.backend.approve_memory_proposal(pid)
+        self._pending_proposal = None
+        self.memory_approval_card.setVisible(False)
+        if res.get("status") == "ok":
+            self.status_line.setText(f"Approved and saved memory [{res.get('memory_id')}].")
+        else:
+            self.status_line.setText(str(res.get("error") or "Unable to save memory."))
+
+    def _deny_pending_memory(self) -> None:
+        if not self._pending_proposal:
+            return
+        pid = str(self._pending_proposal.get("proposal_id", ""))
+        self.backend.deny_memory_proposal(pid)
+        self._pending_proposal = None
+        self.memory_approval_card.setVisible(False)
+        self.status_line.setText("Memory suggestion discarded. ULTRON will not ask about it again.")
 
     def reset_conversation(self) -> None:
         if self._busy:
             return
         self.backend.reset_conversation_context()
         self._messages.clear()
+        self._streaming_index = None
         self._render_transcript()
         self.status_line.setText("Conversation context cleared. Persistent SQLite memories remain intact.")
+
+    def refresh_theme(self) -> None:
+        self._render_transcript()
 
     def _render_transcript(self) -> None:
         if not self._messages:
@@ -608,7 +806,7 @@ class VisionPage(BaseSectionPage):
 # E. MEMORY CENTER
 # ======================================================================
 class MemoryPage(BaseSectionPage):
-    """Connected read-only view of ULTRON's ContextManager and SQLite MemoryManager."""
+    """Interactive permission-first Memory Center with FTS5 search, CRUD, approvals, and audit."""
 
     def __init__(
         self,
@@ -618,54 +816,144 @@ class MemoryPage(BaseSectionPage):
     ) -> None:
         super().__init__(
             "Memory Center",
-            "Live inspection of short-term session context and local SQLite long-term memory.",
+            "Permission-first memory control: permanent memories save only with explicit user approval.",
             backend,
             workers,
             parent,
         )
         self.refresh_btn = QPushButton("Refresh Memories")
         self.refresh_btn.clicked.connect(self.refresh)
-        self.header_actions.addWidget(StatusBadge("Read-Only · Full UI Phase 2", tone="accent"))
+        self.header_actions.addWidget(StatusBadge("Permission-First · FTS5", tone="ok"))
         self.header_actions.addWidget(self.refresh_btn)
-
-        self.body_layout.addWidget(
-            PlannedBanner(
-                "Phase 2 — Write Controls",
-                "Reads directly from the existing SQLite database (no duplicate store). Search, Add, and Delete UI "
-                "controls will be wired in Phase 2 (existing /memory terminal commands work today).",
-            )
-        )
 
         grid = QGridLayout()
         grid.setSpacing(12)
         self.tile_short = MetricTile("Short-Term Messages", "—", "In-memory ContextManager turns")
-        self.tile_long = MetricTile("Persistent Memories", "—", "Stored locally in SQLite")
-        self.tile_db = MetricTile("Database Path", backend.settings.db_path, "Single local SQLite store")
+        self.tile_long = MetricTile("Approved Memories", "—", "Stored locally in SQLite + FTS5")
+        self.tile_pending = MetricTile("Pending Approvals", "0", "Waiting for your explicit decision")
         grid.addWidget(self.tile_short, 0, 0)
         grid.addWidget(self.tile_long, 0, 1)
-        grid.addWidget(self.tile_db, 0, 2)
+        grid.addWidget(self.tile_pending, 0, 2)
         self.body_layout.addLayout(grid)
 
-        card = SectionCard("Saved Long-Term & Episodic Memories")
+        # Pending Approvals Card
+        pending_card = SectionCard(
+            "Pending Memory Approvals",
+            "Denied proposals are discarded immediately (only a hash is kept so ULTRON never asks again).",
+        )
+        self.pending_table = _make_readonly_table(["Proposal ID", "Category", "Layer", "Importance", "Content"])
+        self.pending_table.setMinimumHeight(100)
+        pending_card.body_layout.addWidget(self.pending_table)
+        p_btns = QHBoxLayout()
+        self.btn_approve = QPushButton("Approve Selected")
+        self.btn_approve.setObjectName("PrimaryButton")
+        self.btn_approve.clicked.connect(self._approve_selected)
+        self.btn_deny = QPushButton("Deny Selected")
+        self.btn_deny.clicked.connect(self._deny_selected)
+        p_btns.addWidget(self.btn_approve)
+        p_btns.addWidget(self.btn_deny)
+        p_btns.addStretch(1)
+        pending_card.body_layout.addLayout(p_btns)
+        self.body_layout.addWidget(pending_card)
+
+        # Search & Explicit Add Bar
+        controls_card = SectionCard("Search & Manage Saved Memories")
+        search_row = QHBoxLayout()
+        self.search_box = QLineEdit()
+        self.search_box.setPlaceholderText("FTS5 search approved memories...")
+        self.search_box.returnPressed.connect(self.run_search)
+        self.btn_search = QPushButton("Search")
+        self.btn_search.clicked.connect(self.run_search)
+        self.btn_clear_search = QPushButton("Show All")
+        self.btn_clear_search.clicked.connect(self.refresh)
+        search_row.addWidget(self.search_box, 1)
+        search_row.addWidget(self.btn_search)
+        search_row.addWidget(self.btn_clear_search)
+        controls_card.body_layout.addLayout(search_row)
+
+        add_row = QHBoxLayout()
+        self.add_box = QLineEdit()
+        self.add_box.setPlaceholderText("Explicitly add a permanent memory...")
+        self.category_combo = QComboBox()
+        self.category_combo.addItems(["general", "preference", "fact", "project", "episodic"])
+        self.btn_add = QPushButton("Save Memory")
+        self.btn_add.setObjectName("PrimaryButton")
+        self.btn_add.clicked.connect(self.add_memory)
+        add_row.addWidget(self.add_box, 1)
+        add_row.addWidget(self.category_combo)
+        add_row.addWidget(self.btn_add)
+        controls_card.body_layout.addLayout(add_row)
+
         self.memory_table = _make_readonly_table(["ID", "Category", "Importance", "Source", "Updated", "Content"])
-        card.body_layout.addWidget(self.memory_table)
+        controls_card.body_layout.addWidget(self.memory_table)
+
+        action_row = QHBoxLayout()
+        self.btn_edit = QPushButton("Edit Selected")
+        self.btn_edit.clicked.connect(self._edit_selected)
+        self.btn_delete = QPushButton("Delete Selected")
+        self.btn_delete.clicked.connect(self._delete_selected)
+        action_row.addWidget(self.btn_edit)
+        action_row.addWidget(self.btn_delete)
+        action_row.addStretch(1)
+        controls_card.body_layout.addLayout(action_row)
+
         self.error_label = QLabel("")
         self.error_label.setObjectName("MutedText")
-        card.body_layout.addWidget(self.error_label)
-        self.body_layout.addWidget(card)
+        controls_card.body_layout.addWidget(self.error_label)
+        self.body_layout.addWidget(controls_card)
+
+        audit_card = SectionCard("Memory Audit History", "Redacted log of saves, approvals, denials, edits, and deletions.")
+        self.audit_table = _make_readonly_table(["Timestamp", "Event", "Outcome", "Memory ID", "Detail"])
+        self.audit_table.setMinimumHeight(110)
+        audit_card.body_layout.addWidget(self.audit_table)
+        self.body_layout.addWidget(audit_card)
 
     def refresh(self) -> None:
         self.refresh_btn.setEnabled(False)
         self.workers.submit(
-            self.backend.get_memory_snapshot,
-            on_success=self._apply_snapshot,
+            self._load_all,
+            on_success=self._apply_bundle,
             on_error=lambda msg: self.error_label.setText(msg),
             on_done=lambda: self.refresh_btn.setEnabled(True),
         )
 
+    def _load_all(self) -> Dict[str, Any]:
+        return {
+            "snapshot": self.backend.get_memory_snapshot(),
+            "pending": self.backend.get_pending_memory_proposals(),
+            "audit": self.backend.get_memory_audit_log(limit=25),
+        }
+
+    def _apply_bundle(self, bundle: Dict[str, Any]) -> None:
+        self._apply_snapshot(bundle["snapshot"])
+        pending = bundle.get("pending") or []
+        self.tile_pending.set_metric(str(len(pending)), "Waiting for your explicit decision")
+        p_rows = [
+            (
+                p["proposal_id"],
+                p["category"],
+                p["layer"],
+                f"{float(p['importance']):.2f}",
+                p["content"],
+            )
+            for p in pending
+        ]
+        _fill_table(self.pending_table, p_rows, empty_text="No pending memory proposals.")
+        audit = bundle.get("audit") or []
+        a_rows = [
+            (
+                str(ev.get("timestamp", ""))[:19],
+                ev.get("event_type", ""),
+                ev.get("outcome", ""),
+                ev.get("memory_id") or "—",
+                ev.get("detail", ""),
+            )
+            for ev in audit
+        ]
+        _fill_table(self.audit_table, a_rows, empty_text="No memory audit events recorded yet.")
+
     def _apply_snapshot(self, snap: MemorySnapshot) -> None:
         self.tile_short.set_metric(str(len(snap.short_term_messages)), "Bounded active turn buffer")
-        self.tile_db.set_metric(snap.db_path, "Read permission: " + ("Allowed" if snap.read_allowed else "Denied"))
         if snap.error:
             self.tile_long.set_metric("Unavailable", snap.error)
             self.error_label.setText(snap.error)
@@ -673,7 +961,7 @@ class MemoryPage(BaseSectionPage):
             return
 
         self.error_label.setText("")
-        self.tile_long.set_metric(str(len(snap.long_term_records)), "Active SQLite records loaded")
+        self.tile_long.set_metric(str(len(snap.long_term_records)), f"DB: {snap.db_path}")
         rows = [
             (
                 r["id"],
@@ -686,6 +974,111 @@ class MemoryPage(BaseSectionPage):
             for r in snap.long_term_records
         ]
         _fill_table(self.memory_table, rows, empty_text="No persistent memories saved yet.")
+
+    def run_search(self) -> None:
+        query = self.search_box.text().strip()
+        if not query:
+            self.refresh()
+            return
+        hits = self.backend.search_memories(query, limit=30)
+        rows = [
+            (
+                r["id"],
+                r["category"],
+                f"{float(r['importance']):.2f}",
+                r["source"],
+                str(r["updated_at"])[:19],
+                r["content"],
+            )
+            for r in hits
+        ]
+        _fill_table(self.memory_table, rows, empty_text="No matching memories found.")
+        self.error_label.setText(f"Showing {len(hits)} FTS5 search result(s) for '{query}'.")
+
+    def add_memory(self) -> None:
+        content = self.add_box.text().strip()
+        if not content:
+            return
+        category = self.category_combo.currentText()
+        try:
+            res = self.backend.add_memory_explicit(content, category=category)
+        except Exception as exc:
+            self.error_label.setText(str(exc))
+            return
+        if res.get("status") == "ok":
+            self.add_box.clear()
+            self.error_label.setText(f"Saved memory [{res['memory_id']}].")
+            self.refresh()
+        else:
+            self.error_label.setText(str(res.get("error") or "Unable to save memory."))
+
+    def _selected_id(self, table: QTableWidget) -> Optional[str]:
+        row = table.currentRow()
+        if row < 0:
+            return None
+        item = table.item(row, 0)
+        if item is None:
+            return None
+        val = item.text().strip()
+        return val if val and not val.startswith("No ") else None
+
+    def _approve_selected(self) -> None:
+        pid = self._selected_id(self.pending_table)
+        if not pid:
+            return
+        res = self.backend.approve_memory_proposal(pid)
+        self.error_label.setText(
+            f"Approved and saved memory [{res.get('memory_id')}]."
+            if res.get("status") == "ok"
+            else str(res.get("error") or "Approval failed.")
+        )
+        self.refresh()
+
+    def _deny_selected(self) -> None:
+        pid = self._selected_id(self.pending_table)
+        if not pid:
+            return
+        self.backend.deny_memory_proposal(pid)
+        self.error_label.setText("Denied and discarded proposal. ULTRON will not ask again.")
+        self.refresh()
+
+    def _edit_selected(self) -> None:
+        mid = self._selected_id(self.memory_table)
+        if not mid:
+            return
+        row = self.memory_table.currentRow()
+        current_item = self.memory_table.item(row, 5)
+        current_text = current_item.text() if current_item else ""
+        new_text, ok = QInputDialog.getText(self, "Edit Memory", "Updated memory text:", text=current_text)
+        if not ok or not new_text.strip():
+            return
+        try:
+            res = self.backend.update_memory_explicit(mid, content=new_text.strip())
+            self.error_label.setText(
+                f"Updated memory [{mid}]." if res.get("status") == "ok" else str(res.get("error"))
+            )
+        except Exception as exc:
+            self.error_label.setText(str(exc))
+            return
+        self.refresh()
+
+    def _delete_selected(self) -> None:
+        mid = self._selected_id(self.memory_table)
+        if not mid:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Delete Memory",
+            f"Permanently delete memory [{mid}]?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        res = self.backend.delete_memory_explicit(mid)
+        self.error_label.setText(
+            f"Deleted memory [{mid}]." if res.get("status") == "ok" else str(res.get("error") or "Delete failed.")
+        )
+        self.refresh()
 
 
 # ======================================================================
@@ -922,7 +1315,9 @@ class MissionPage(BaseSectionPage):
 # I. SETTINGS
 # ======================================================================
 class SettingsPage(BaseSectionPage):
-    """Sanitized read-only configuration and local storage telemetry."""
+    """Runtime theme & routing policy controls plus sanitized configuration snapshot."""
+
+    theme_changed = Signal(str)
 
     def __init__(
         self,
@@ -932,15 +1327,48 @@ class SettingsPage(BaseSectionPage):
     ) -> None:
         super().__init__(
             "Settings",
-            "Active runtime configuration loaded from ULTRON Settings and local storage footprint.",
+            "Switch appearance themes, AI routing policy, and inspect sanitized local storage settings.",
             backend,
             workers,
             parent,
         )
         self.refresh_btn = QPushButton("Refresh Settings")
         self.refresh_btn.clicked.connect(self.refresh)
-        self.header_actions.addWidget(StatusBadge("Read-Only View", tone="neutral"))
+        self.header_actions.addWidget(StatusBadge("Interactive · Secrets Hidden", tone="accent"))
         self.header_actions.addWidget(self.refresh_btn)
+
+        controls_card = SectionCard(
+            "Appearance & AI Routing",
+            "Changes apply immediately for this session. API keys are never displayed here.",
+        )
+        row = QHBoxLayout()
+        row.setSpacing(12)
+
+        row.addWidget(QLabel("Theme:"))
+        self.theme_combo = QComboBox()
+        for tid, label in list_themes():
+            self.theme_combo.addItem(label, tid)
+        idx = self.theme_combo.findData(current_theme_name())
+        if idx >= 0:
+            self.theme_combo.setCurrentIndex(idx)
+        self.theme_combo.currentIndexChanged.connect(self._on_theme_selected)
+        row.addWidget(self.theme_combo)
+
+        row.addSpacing(20)
+        row.addWidget(QLabel("Routing Policy:"))
+        self.policy_combo = QComboBox()
+        self.policy_combo.addItems(
+            ["cloud_first_local_fallback", "local_first", "local_only", "task_routed"]
+        )
+        self.policy_combo.currentTextChanged.connect(self._on_policy_selected)
+        row.addWidget(self.policy_combo)
+        row.addStretch(1)
+        controls_card.body_layout.addLayout(row)
+
+        self.feedback_label = QLabel("")
+        self.feedback_label.setObjectName("MutedText")
+        controls_card.body_layout.addWidget(self.feedback_label)
+        self.body_layout.addWidget(controls_card)
 
         card = SectionCard(
             "Configuration & Storage",
@@ -950,12 +1378,41 @@ class SettingsPage(BaseSectionPage):
         card.body_layout.addWidget(self.settings_table)
         self.body_layout.addWidget(card)
 
+    def _on_theme_selected(self) -> None:
+        tid = self.theme_combo.currentData()
+        if isinstance(tid, str):
+            self.theme_changed.emit(tid)
+            self.feedback_label.setText(f"Theme switched to {self.theme_combo.currentText()}.")
+            self.refresh()
+
+    def _on_policy_selected(self, policy_name: str) -> None:
+        if not policy_name:
+            return
+        res = self.backend.set_routing_policy(policy_name)
+        if res.get("status") == "ok":
+            self.feedback_label.setText(f"Routing policy set to '{policy_name}'.")
+            self.refresh()
+        elif res.get("status") == "unavailable":
+            self.feedback_label.setText("Direct Ollama mode active (no ProviderRouter attached).")
+
     def refresh(self) -> None:
         data = self.backend.get_settings_snapshot()
+        self.policy_combo.blockSignals(True)
+        self.policy_combo.setCurrentText(data.get("routing_policy", "local_only"))
+        self.policy_combo.blockSignals(False)
+
+        self.theme_combo.blockSignals(True)
+        t_idx = self.theme_combo.findData(current_theme_name())
+        if t_idx >= 0:
+            self.theme_combo.setCurrentIndex(t_idx)
+        self.theme_combo.blockSignals(False)
+
         rows = [
             ("Application Name", data["app_name"]),
             ("Ollama Server URL", data["ollama_base_url"]),
             ("Active Model", data["ollama_model"]),
+            ("Routing Policy", data.get("routing_policy", "local_only")),
+            ("Active Providers", data.get("providers", "ollama")),
             ("Request Timeout", data["ollama_timeout"]),
             ("Temperature", data["ollama_temperature"]),
             ("Max Tokens", data["ollama_max_tokens"]),

@@ -10,11 +10,21 @@ def test_privileged_allowed_and_denied(engine):
     # Privileged action denied by default
     result_denied = engine.run(Action.EXECUTE_TASK)
     assert result_denied["status"] == "denied"
-    # Grant permission and test success
+
+    # Granting an unregistered action fails closed (never simulates success)
     engine.permission_engine.grant(Action.EXECUTE_TASK)
-    result_success = engine.run(Action.EXECUTE_TASK)
+    result_unregistered = engine.run(Action.EXECUTE_TASK)
+    assert result_unregistered["status"] == "not_implemented"
+    assert result_unregistered["verified"] is False
+    assert "output" not in result_unregistered
+
+    # With a registered handler, execution succeeds cleanly
+    engine.register_handler(Action.EXECUTE_TASK, lambda target=None, **_: {"done": True, "target": target, "verified": True})
+    result_success = engine.run(Action.EXECUTE_TASK, target="demo")
     assert result_success["status"] == "success"
-    assert result_success["output"] == "simulated"
+    assert result_success["verified"] is True
+    assert result_success["result"] == {"done": True, "target": "demo", "verified": True}
+
     # Revoke and ensure denied again
     engine.permission_engine.revoke(Action.EXECUTE_TASK)
     result_again = engine.run(Action.EXECUTE_TASK)

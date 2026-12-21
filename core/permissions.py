@@ -354,10 +354,15 @@ class PermissionEngine:
                     else:
                         self._user_grants.pop(action, None)
                     if self._store is not None:
-                        # Update store if permanent grant for that target was removed.
-                        perm_remaining = [g for g in remaining if g.grant_type == GrantType.PERMANENT]
+                        # Remove only the revoked target's persisted permanent grant.
+                        perm_remaining = [
+                            g
+                            for g in remaining
+                            if g.grant_type == GrantType.PERMANENT
+                            and (self._normalize_target(action, g.target) if g.target is not None else None) == clean_target
+                        ]
                         if not perm_remaining:
-                            self._store.delete_grant(action.name)
+                            self._store.delete_grant(action.name, target=clean_target)
 
             if changed:
                 self._audit(

@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     log_file: str = "ultron.log"
     db_path: str = "ultron.db"
 
+    # Local Ollama (offline primary/fallback)
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5-coder:3b"
     ollama_timeout: float = 30.0
@@ -28,6 +29,26 @@ class Settings(BaseSettings):
         "You are ULTRON, a personal digital intelligence. "
         "The prompt is a conversation transcript. Reply to the latest user turn."
     )
+
+    # Hybrid AI routing (API keys are read strictly from OPENROUTER_API_KEY / GEMINI_API_KEY env vars)
+    routing_policy: str = "cloud_first_local_fallback"
+    cloud_timeout: float = 30.0
+    redact_cloud_prompts: bool = True
+    provider_failure_threshold: int = 3
+    provider_cooldown_seconds: float = 60.0
+
+    # OpenRouter (primary cloud)
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    openrouter_model: str = "nvidia/nemotron-3-nano-30b-a3b:free"
+
+    # Gemini API (secondary cloud)
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    gemini_model: str = "gemini-2.0-flash"
+
+    # Optional OmniRoute loopback proxy (127.0.0.1 only)
+    omniroute_enabled: bool = False
+    omniroute_base_url: str = "http://127.0.0.1:20128/v1"
+    omniroute_model: str = "ultron-free/nemotron-nano"
 
     # Pydantic v2 configuration – ensures the env prefix is applied.
     model_config = ConfigDict(env_prefix="ULTRON_")
