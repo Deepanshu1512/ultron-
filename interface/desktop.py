@@ -18,7 +18,7 @@ from interface.desktop_ui.backend import DesktopBackendService
 from interface.desktop_ui.main_window import UltronMainWindow
 from interface.desktop_ui.theme import apply_theme
 from memory.memory_manager import MemoryManager
-from voice.conversation import VoiceConversationManager
+from voice.conversation import VoiceConversationManager, build_voice_manager
 
 
 @dataclass
@@ -43,6 +43,16 @@ class DesktopSession:
         close_voice = getattr(self.voice_manager, "close", None)
         if callable(close_voice):
             close_voice()
+
+        cam = getattr(self.orchestrator, "camera_controller", None)
+        close_cam = getattr(cam, "close", None)
+        if callable(close_cam):
+            close_cam()
+
+        analyzer = getattr(self.orchestrator, "vision_analyzer", None)
+        close_analyzer = getattr(analyzer, "close", None)
+        if callable(close_analyzer):
+            close_analyzer()
 
         router = getattr(self.orchestrator, "provider_router", None)
         close_router = getattr(router, "close", None)
@@ -101,10 +111,22 @@ def build_desktop_application(
             provider_router=active_router,
         )
 
+    active_voice = voice_manager
+    if active_voice is None:
+        active_voice = build_voice_manager(
+            orchestrator,
+            preferred_tts=active_settings.tts_provider,
+            piper_model_path=active_settings.piper_model_path,
+            edge_tts_enabled=active_settings.edge_tts_enabled,
+            edge_tts_cloud_consent=active_settings.edge_tts_cloud_consent,
+            voice_id_threshold=active_settings.voice_id_threshold,
+            barge_in_enabled=active_settings.voice_barge_in_enabled,
+        )
+
     backend = DesktopBackendService(
         orchestrator,
         settings=active_settings,
-        voice_manager=voice_manager,
+        voice_manager=active_voice,
     )
 
     session_holder: dict[str, DesktopSession] = {}
@@ -125,7 +147,7 @@ def build_desktop_application(
         backend=backend,
         app=app,
         window=window,
-        voice_manager=voice_manager,
+        voice_manager=active_voice,
     )
     session_holder["session"] = session
     return session

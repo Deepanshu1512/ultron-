@@ -12,7 +12,9 @@ from collections.abc import Iterator
 from typing import Any, Dict, List, Optional
 
 from automation.computer import ComputerAutomation
+from brain.decision_engine import DecisionEngine
 from brain.llm_manager import LLMConfig, LLMError, LLMManager
+from brain.planner import TaskPlanner
 from brain.providers.base import (
     ChatMessage,
     GenerationRequest,
@@ -32,8 +34,13 @@ from core.execution_engine import ExecutionEngine
 from core.logger import logger
 from core.permission_store import PermissionStore
 from core.permissions import Action, PermissionEngine
+from core.plan_executor import PlanExecutor
 from core.task_manager import TaskManager, TaskStatus
 from memory.memory_manager import MemoryManager
+from perception.camera import CameraController
+from perception.environment import EnvironmentObserver
+from perception.screen import ScreenPerceptionService
+from perception.vision import GeminiCloudVisionProvider, OllamaVisionProvider, VisionAnalyzer
 
 
 _CONNECTION_ERROR = "I can't reach the language model right now. Please try again."
@@ -112,6 +119,46 @@ class Orchestrator:
         if callable(set_mem_bus):
             set_mem_bus(self._event_bus)
         self._computer = computer or ComputerAutomation(execution_engine=self._exec_eng)
+        self._decision_engine = DecisionEngine(
+            computer=self._computer,
+            permission_engine=self._exec_eng.permission_engine,
+        )
+        self._planner = TaskPlanner(
+            permission_engine=self._exec_eng.permission_engine,
+            computer=self._computer,
+            provider_router=self._provider_router,
+        )
+        mem_db = getattr(self._memory_mgr, "database", None)
+        self._plan_executor = PlanExecutor(
+            self._exec_eng,
+            database=mem_db,
+            event_bus=self._event_bus,
+        )
+        self._camera = CameraController(
+            self._exec_eng.permission_engine,
+            event_bus=self._event_bus,
+        )
+        self._screen_perception = ScreenPerceptionService(
+            self._exec_eng,
+            self._computer.screenshot_cache,
+        )
+        self._vision_analyzer = VisionAnalyzer(
+            self._exec_eng.permission_engine,
+            local_provider=OllamaVisionProvider(
+                base_url=self._settings.ollama_base_url,
+                model=self._settings.vision_local_model,
+                timeout=self._settings.ollama_timeout,
+            ),
+            cloud_provider=GeminiCloudVisionProvider(
+                base_url=self._settings.gemini_base_url,
+                model=self._settings.gemini_model,
+                enabled=self._settings.vision_cloud_enabled,
+                timeout=self._settings.cloud_timeout,
+            ),
+            screenshot_cache=self._computer.screenshot_cache,
+            event_bus=self._event_bus,
+        )
+        self._env_observer = EnvironmentObserver(self._exec_eng)
         # Store task results independently of context so they survive context resets.
         self._task_results: Dict[str, Any] = {}
 
@@ -667,3 +714,31 @@ class Orchestrator:
     @property
     def provider_router(self) -> Optional[ProviderRouter]:
         return self._provider_router
+
+    @property
+    def decision_engine(self) -> DecisionEngine:
+        return self._decision_engine
+
+    @property
+    def planner(self) -> TaskPlanner:
+        return self._planner
+
+    @property
+    def plan_executor(self) -> PlanExecutor:
+        return self._plan_executor
+
+    @property
+    def camera_controller(self) -> CameraController:
+        return self._camera
+
+    @property
+    def screen_perception(self) -> ScreenPerceptionService:
+        return self._screen_perception
+
+    @property
+    def vision_analyzer(self) -> VisionAnalyzer:
+        return self._vision_analyzer
+
+    @property
+    def environment_observer(self) -> EnvironmentObserver:
+        return self._env_observer

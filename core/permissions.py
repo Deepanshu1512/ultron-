@@ -61,6 +61,7 @@ class Action(Enum):
     KEYBOARD_CONTROL = auto()
     WRITE_WORKSPACE_FILES = auto()
     COPY_MOVE_FILES = auto()
+    CAPTURE_CAMERA = auto()
 
     # SENSITIVE - require explicit grant AND fresh bound confirmation per execution
     OVERWRITE_FILE = auto()
@@ -72,6 +73,7 @@ class Action(Enum):
     MAKE_CALL = auto()
     ACCOUNT_CREATE = auto()
     EXTERNAL_AUTOMATION = auto()
+    ANALYZE_IMAGE_CLOUD = auto()
 
 
 @dataclass(frozen=True)
@@ -144,6 +146,7 @@ class PermissionEngine:
         Action.KEYBOARD_CONTROL,
         Action.WRITE_WORKSPACE_FILES,
         Action.COPY_MOVE_FILES,
+        Action.CAPTURE_CAMERA,
     }
 
     _sensitive_actions = {
@@ -156,6 +159,7 @@ class PermissionEngine:
         Action.MAKE_CALL,
         Action.ACCOUNT_CREATE,
         Action.EXTERNAL_AUTOMATION,
+        Action.ANALYZE_IMAGE_CLOUD,
     }
 
     _target_scoped_actions = {

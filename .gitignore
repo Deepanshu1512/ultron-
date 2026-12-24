@@ -37,7 +37,10 @@ logs/
 # Runtime captures, personal recordings & local models
 screenshots/
 captures/
+frames/
 recordings/
+voiceid/
+*voiceprint*
 models/
 weights/
 *.wav

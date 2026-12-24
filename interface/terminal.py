@@ -10,6 +10,7 @@ import uuid
 from typing import Callable, List, Optional
 
 from brain.llm_manager import LLMError, LLMManager
+from brain.planner import PlanValidationError
 from brain.router import ProviderRouter, build_provider_router
 from config.settings import Settings
 from core.events import RuntimeEventBus
@@ -35,10 +36,12 @@ Commands:
   /memory       Manage persistent memories
   /voice        Voice interaction controls
   /screen       Inspect active window and capture screen
+  /vision       Inspect vision providers, camera status, and screen analysis
   /apps         Inspect, launch, and close applications
   /system       Display host system status
   /computer     Display computer automation and permission status
   /permissions  Manage and audit ULTRON permissions
+  /plan         Create, inspect, approve, pause, and cancel task plans
   /reset        Clear the current conversation
   /status       Show connection and model status
   /exit         Shut down ULTRON
@@ -61,14 +64,18 @@ Memory commands:
 
 VOICE_HELP_TEXT = """\
 Voice commands:
-  /voice              Show voice controls
-  /voice start        Start voice interaction
-  /voice stop         Stop voice interaction and speech
-  /voice status       Display current voice state
-  /voice listen       Capture one spoken turn
-  /voice mute         Mute microphone
-  /voice unmute       Unmute microphone
-  /voice stop-speech  Stop current speech output
+  /voice                 Show voice controls
+  /voice start           Start explicit voice interaction
+  /voice stop            Stop voice interaction, continuous mode, and speech
+  /voice status          Display current voice state & providers
+  /voice listen          Capture one spoken turn (push-to-talk)
+  /voice mute            Mute microphone
+  /voice unmute          Unmute microphone
+  /voice stop-speech     Stop current speech output
+  /voice interrupt       Barge-in interrupt current speech/turn
+  /voice providers       Show STT/TTS provider health status
+  /voice devices         List detected input/output audio devices
+  /voice tts <provider>  Set preferred TTS provider (kokoro|piper|sapi5|edge)
 """
 
 SCREEN_HELP_TEXT = """\
@@ -106,6 +113,19 @@ Permission commands:
   /permissions revoke-temporary              Revoke all temporary and one-time grants
   /permissions revoke-all                    Revoke all user-granted permissions
   /permissions audit [limit]                 Show recent permission audit events
+"""
+
+PLAN_HELP_TEXT = """\
+Plan commands:
+  /plan                  Show plan commands
+  /plan create <goal>    Draft a bounded execution plan (does not run)
+  /plan list             List active and historical plans
+  /plan show <plan_id>   Inspect steps, dependencies, risk tiers, and results
+  /plan run <plan_id>    Approve and execute permitted steps
+  /plan approve <id>     Alias for /plan run <id>
+  /plan reject <id>      Reject a draft plan
+  /plan pause <id>       Pause an active plan
+  /plan cancel <id>      Cancel a plan
 """
 
 _UNUSABLE_RESPONSE = "The language model returned an unusable response. Please try again."
@@ -197,6 +217,9 @@ class TerminalSession:
         if command == "/screen" or command.startswith("/screen "):
             self.handle_screen_command(text)
             return False
+        if command == "/vision" or command.startswith("/vision "):
+            self.handle_vision_command(text)
+            return False
         if command == "/apps" or command.startswith("/apps "):
             self.handle_apps_command(text)
             return False
@@ -209,8 +232,54 @@ class TerminalSession:
         if command == "/permissions" or command.startswith("/permissions "):
             self.handle_permissions_command(text)
             return False
+        if command == "/plan" or command.startswith("/plan "):
+            self.handle_plan_command(text)
+            return False
         self.write("Unknown command. Type /help for available commands.")
         return False
+
+    def handle_vision_command(self, text: str) -> None:
+        """Handle ``/vision`` subcommands (camera OFF & local-only by default)."""
+        parts = text.split(None, 2)
+        sub = parts[1].lower() if len(parts) > 1 else "status"
+        cam = getattr(self.orchestrator, "camera_controller", None)
+        analyzer = getattr(self.orchestrator, "vision_analyzer", None)
+        screen = getattr(self.orchestrator, "screen_perception", None)
+
+        if sub == "status":
+            if cam is None:
+                self.write("Vision subsystem unavailable.")
+                return
+            self.write(f"Camera state: {cam.state.value} (available={cam.is_available})")
+            self.write("Cloud image upload: disabled unless explicitly granted and confirmed.")
+            return
+        if sub == "providers":
+            if analyzer is None:
+                self.write("Vision analyzer unavailable.")
+                return
+            for p in analyzer.list_provider_health():
+                loc = "local" if p["is_local"] else "cloud"
+                self.write(f"[{p['provider_id']}] ({loc}): enabled={p['enabled']}, available={p['available']} — {p['detail']}")
+            return
+        if sub == "screen":
+            if screen is None or analyzer is None:
+                self.write("Screen perception unavailable.")
+                return
+            res = screen.capture(scope="primary_display")
+            if res.get("status") != "success":
+                self.write(f"Screen capture failed: {res.get('error')}")
+                return
+            snap = res["snapshot"]
+            self.write(f"Captured screen ({snap.width}x{snap.height}, artifact={snap.artifact_id}).")
+            return
+        if sub == "clear":
+            if analyzer is not None:
+                analyzer.clear_frames()
+            if cam is not None:
+                cam.stop()
+            self.write("Cleared cached frames and stopped camera.")
+            return
+        self.write("Usage: /vision <status|providers|screen|clear>")
 
     def handle_screen_command(self, text: str) -> None:
         """Handle explicit screen inspection and capture commands."""
@@ -386,6 +455,121 @@ class TerminalSession:
         if engine is not None and hasattr(engine, "registered_actions"):
             registered = ", ".join(sorted(act.name for act in engine.registered_actions))
             self.write(f"Registered actions: {registered or 'none'}")
+
+    def handle_plan_command(self, text: str) -> None:
+        """Handle ``/plan`` commands for bounded, permission-checked task planning."""
+        parts = text.split(None, 2)
+        if len(parts) == 1:
+            self.write(PLAN_HELP_TEXT.rstrip())
+            return
+        sub = parts[1].lower()
+        arg = parts[2].strip() if len(parts) > 2 else ""
+
+        planner = getattr(self.orchestrator, "planner", None)
+        executor = getattr(self.orchestrator, "plan_executor", None)
+        if planner is None or executor is None:
+            self.write("Task planner is unavailable.")
+            return
+
+        try:
+            if sub == "create":
+                if not arg:
+                    self.write("Usage: /plan create <goal>")
+                    return
+                plan = planner.create_plan(arg)
+                executor.register_plan(plan)
+                self.write(f"Drafted plan [{plan.plan_id}] ({len(plan.steps)} step(s)) — status: {plan.status.value}")
+                for step in plan.steps:
+                    deps = f" deps={','.join(step.depends_on)}" if step.depends_on else ""
+                    self.write(f"  {step.step_id}: {step.action.name}({step.target or ''}) [{step.risk_tier}/{step.policy.value}]{deps}")
+                self.write(f"Inspect with /plan show {plan.plan_id} or run with /plan run {plan.plan_id}.")
+                return
+
+            if sub == "list":
+                plans = executor.list_plans(limit=20)
+                if not plans:
+                    self.write("No execution plans recorded.")
+                    return
+                for p in plans:
+                    pct = int(round(p.progress_fraction * 100))
+                    self.write(f"[{p.plan_id}] {p.status.value} ({pct}%) — {p.goal}")
+                return
+
+            if sub == "show":
+                if not arg:
+                    self.write("Usage: /plan show <plan_id>")
+                    return
+                plan = executor.get_plan(arg)
+                if plan is None:
+                    self.write(f"Plan '{arg}' not found.")
+                    return
+                self.write(f"Plan [{plan.plan_id}] — {plan.status.value} ({int(round(plan.progress_fraction * 100))}%)")
+                self.write(f"Goal: {plan.goal}")
+                if plan.summary:
+                    self.write(f"Summary: {plan.summary}")
+                for s in plan.steps:
+                    deps = f" deps={','.join(s.depends_on)}" if s.depends_on else ""
+                    detail = s.error or s.result_summary or ""
+                    suffix = f" -> {detail}" if detail else ""
+                    self.write(
+                        f"  {s.step_id} [{s.status.value}] {s.action.name}({s.target or ''}) "
+                        f"[{s.risk_tier}/{s.policy.value}] attempts={s.attempts}{deps}{suffix}"
+                    )
+                return
+
+            if sub in {"run", "approve"}:
+                if not arg:
+                    self.write("Usage: /plan run <plan_id>")
+                    return
+                plan = executor.get_plan(arg)
+                if plan is None:
+                    self.write(f"Plan '{arg}' not found.")
+                    return
+                tokens = {}
+                perms = self._permission_engine()
+                for s in plan.steps:
+                    if perms is not None and perms.requires_confirmation(s.action) and s.status.value in {"PENDING", "AWAITING_CONFIRMATION"}:
+                        if not self._confirm(f"Confirm sensitive step {s.step_id} {s.action.name}({s.target or ''})? (yes/no): "):
+                            self.write(f"Confirmation declined for step '{s.step_id}'.")
+                            return
+                        tokens[s.step_id] = perms.create_confirmation(
+                            s.action,
+                            target=s.target,
+                            request_id=f"{plan.plan_id}:{s.step_id}:{s.attempts + 1}",
+                        )
+                updated = executor.execute_plan(plan.plan_id, approved=True, confirmation_tokens=tokens)
+                self.write(f"Plan [{updated.plan_id}] ended with status {updated.status.value}: {updated.summary}")
+                return
+
+            if sub == "reject":
+                if not arg:
+                    self.write("Usage: /plan reject <plan_id>")
+                    return
+                updated = executor.reject_plan(arg)
+                self.write(f"Plan [{updated.plan_id}] status: {updated.status.value}.")
+                return
+
+            if sub == "pause":
+                if not arg:
+                    self.write("Usage: /plan pause <plan_id>")
+                    return
+                updated = executor.pause_plan(arg)
+                self.write(f"Plan [{updated.plan_id}] status: {updated.status.value}.")
+                return
+
+            if sub == "cancel":
+                if not arg:
+                    self.write("Usage: /plan cancel <plan_id>")
+                    return
+                updated = executor.cancel_plan(arg)
+                self.write(f"Plan [{updated.plan_id}] status: {updated.status.value}.")
+                return
+
+            self.write("Unknown plan command. Type /plan for available commands.")
+        except PlanValidationError as exc:
+            self.write(str(exc))
+        except KeyError as exc:
+            self.write(str(exc).strip("'\""))
 
     def handle_permissions_command(self, text: str) -> None:
         """Handle ``/permissions`` inspection, grants, revocations, and audit logs."""
@@ -629,6 +813,36 @@ class TerminalSession:
                 voice.stop_speaking()
                 self.write("Speech stopped.")
                 return
+            if subcommand == "interrupt":
+                voice.interrupt()
+                self.write("Voice interrupted.")
+                return
+            if subcommand == "providers":
+                health = voice.get_provider_health()
+                stt = health.get("stt") or {}
+                self.write(f"STT [{stt.get('provider')}] (local): available={stt.get('available')}")
+                for t in health.get("tts") or []:
+                    loc = "local" if t.get("is_local") else "cloud"
+                    self.write(f"TTS [{t['provider_id']}] ({loc}): enabled={t['enabled']}, available={t['available']} — {t['detail']}")
+                return
+            if subcommand == "devices":
+                health = voice.get_provider_health()
+                ins = health.get("input_devices") or []
+                outs = health.get("output_devices") or []
+                self.write(f"Input devices ({len(ins)}): " + (", ".join(d["name"] for d in ins) or "none"))
+                self.write(f"Output devices ({len(outs)}): " + (", ".join(d["name"] for d in outs) or "none"))
+                return
+            if subcommand == "tts":
+                if len(parts) < 3 or not parts[2].strip():
+                    self.write("Usage: /voice tts <kokoro|piper|sapi5|edge>")
+                    return
+                chosen = parts[2].strip().lower()
+                if chosen == "edge":
+                    self.write("Edge Neural TTS is disabled by default and requires explicit cloud consent in Settings.")
+                    return
+                voice.set_tts_preferences(provider=chosen)
+                self.write(f"Preferred TTS provider set to '{chosen}'.")
+                return
             self.write("Unknown voice command. Type /voice for available controls.")
         except Exception:
             self.write(_VOICE_OPERATION_ERROR)
@@ -661,9 +875,14 @@ class TerminalSession:
         state = voice.status()
         lines = [
             f"Voice active: {'yes' if state.active else 'no'}",
+            f"Mode: {getattr(state, 'mode', 'off')}",
             f"Listening: {'yes' if state.listening else 'no'}",
             f"Speaking: {'yes' if state.speaking else 'no'}",
             f"Muted: {'yes' if state.muted else 'no'}",
+            f"Wake word: {'on' if getattr(state, 'wake_word_enabled', False) else 'off'} ({getattr(state, 'wake_word_state', 'disabled')})",
+            f"Continuous mode: {'on' if getattr(state, 'continuous_enabled', False) else 'off'}",
+            f"Voice ID: {'enrolled' if getattr(state, 'voice_id_enrolled', False) else 'not enrolled'}",
+            f"STT: {getattr(state, 'stt_provider', 'faster-whisper')} · TTS: {getattr(state, 'tts_provider', 'sapi5')}",
             f"Language: {state.language or 'auto'}",
         ]
         if state.last_error:
@@ -933,6 +1152,14 @@ class TerminalSession:
         close_voice = getattr(self.voice_manager, "close", None)
         if callable(close_voice):
             close_voice()
+        cam = getattr(self.orchestrator, "camera_controller", None)
+        close_cam = getattr(cam, "close", None)
+        if callable(close_cam):
+            close_cam()
+        analyzer = getattr(self.orchestrator, "vision_analyzer", None)
+        close_analyzer = getattr(analyzer, "close", None)
+        if callable(close_analyzer):
+            close_analyzer()
         router = getattr(self.orchestrator, "provider_router", None)
         close_router = getattr(router, "close", None)
         if callable(close_router):

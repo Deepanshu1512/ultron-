@@ -6,10 +6,12 @@ import html
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QTextCursor
+from PySide6.QtGui import QPixmap, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -18,9 +20,11 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
@@ -687,10 +691,10 @@ class ChatPage(BaseSectionPage):
 
 
 # ======================================================================
-# C. VOICE CENTER (Phase 3 UI Integration)
+# C. VOICE CENTER (Phase 5 — Voice Intelligence v2)
 # ======================================================================
 class VoicePage(BaseSectionPage):
-    """Voice status view adhering strictly to explicit-mic privacy rules."""
+    """Interactive Voice Center enforcing explicit opt-in privacy rules."""
 
     def __init__(
         self,
@@ -700,65 +704,324 @@ class VoicePage(BaseSectionPage):
     ) -> None:
         super().__init__(
             "Voice Center",
-            "Speech recognition and TTS subsystem telemetry (microphone never activates silently).",
+            "Local-first STT/TTS pipeline, push-to-talk, barge-in, opt-in wake word, and privacy-first Voice ID.",
             backend,
             workers,
             parent,
         )
         self.refresh_btn = QPushButton("Refresh Status")
         self.refresh_btn.clicked.connect(self.refresh)
-        self.header_actions.addWidget(StatusBadge("UI Controls · Phase 3", tone="planned"))
+        self.mode_badge = StatusBadge("Mic OFF · Safe", tone="neutral")
+        self.header_actions.addWidget(self.mode_badge)
         self.header_actions.addWidget(self.refresh_btn)
 
-        self.body_layout.addWidget(
-            PlannedBanner(
-                "Phase 3 — Planned UI",
-                "VoiceConversationManager (Faster-Whisper STT + Windows SAPI TTS) is active in CLI via /voice. "
-                "Interactive desktop buttons are staged for Phase 3 so microphone controls stay explicit.",
-            )
-        )
-
+        # Status tiles (keeps tile_mic == "OFF" at launch)
         grid = QGridLayout()
         grid.setSpacing(12)
         self.tile_mic = MetricTile("Microphone", "OFF", "Never accessed silently")
-        self.tile_stt = MetricTile("Recognition Engine", "Faster-Whisper", "Hindi / English / Hinglish")
-        self.tile_tts = MetricTile("Speech Output", "Windows SAPI", "Local synthesis")
-        self.tile_lang = MetricTile("Language Mode", "auto", "Configurable per session")
+        self.tile_stt = MetricTile("Recognition (STT)", "faster-whisper", "Local offline transcription")
+        self.tile_tts = MetricTile("Speech Output (TTS)", "Idle", "Kokoro → Piper → SAPI5")
+        self.tile_mode = MetricTile("Active Mode", "off", "Wake word & continuous OFF by default")
         grid.addWidget(self.tile_mic, 0, 0)
         grid.addWidget(self.tile_stt, 0, 1)
         grid.addWidget(self.tile_tts, 0, 2)
-        grid.addWidget(self.tile_lang, 0, 3)
+        grid.addWidget(self.tile_mode, 0, 3)
         self.body_layout.addLayout(grid)
 
-        controls = SectionCard("Planned Voice Controls (Phase 3)")
-        row = QHBoxLayout()
-        for label in ("Start Voice (Phase 3)", "Push-to-Talk (Phase 3)", "Mute Mic (Phase 3)", "Stop Speech (Phase 3)"):
-            btn = QPushButton(label)
-            btn.setEnabled(False)
-            row.addWidget(btn)
-        row.addStretch(1)
-        controls.body_layout.addLayout(row)
-        self.note_label = QLabel("")
+        # Explicit Conversation Controls
+        controls = SectionCard(
+            "Conversation Controls",
+            "Audio buffers are released immediately after use. Nothing is recorded without explicit activation.",
+        )
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.btn_ptt = QPushButton("Push-to-Talk")
+        self.btn_ptt.setObjectName("PrimaryButton")
+        self.btn_ptt.clicked.connect(self._on_ptt)
+        self.btn_start = QPushButton("Start Mode")
+        self.btn_start.clicked.connect(self._on_start)
+        self.btn_stop = QPushButton("Stop All")
+        self.btn_stop.clicked.connect(self._on_stop)
+        self.btn_mute = QPushButton("Mute")
+        self.btn_mute.clicked.connect(self._on_toggle_mute)
+        self.btn_interrupt = QPushButton("Interrupt (Barge-In)")
+        self.btn_interrupt.clicked.connect(self._on_interrupt)
+        self.btn_test_mic = QPushButton("Test Mic")
+        self.btn_test_mic.clicked.connect(self._on_test_mic)
+        self.btn_test_spk = QPushButton("Test Speaker")
+        self.btn_test_spk.clicked.connect(self._on_test_speaker)
+        for btn in (
+            self.btn_ptt,
+            self.btn_start,
+            self.btn_stop,
+            self.btn_mute,
+            self.btn_interrupt,
+            self.btn_test_mic,
+            self.btn_test_spk,
+        ):
+            btn_row.addWidget(btn)
+        btn_row.addStretch(1)
+        controls.body_layout.addLayout(btn_row)
+
+        self.note_label = QLabel("Microphone is OFF. Explicit user action is required to capture audio.")
         self.note_label.setObjectName("MutedText")
+        self.note_label.setWordWrap(True)
         controls.body_layout.addWidget(self.note_label)
         self.body_layout.addWidget(controls)
 
+        # Provider, Device & Voice Tuning
+        cfg_card = SectionCard(
+            "STT / TTS Providers & Audio Devices",
+            "Large models are never downloaded automatically. Edge Neural TTS is disabled unless opted in.",
+        )
+        cfg_row = QHBoxLayout()
+        cfg_row.setSpacing(10)
+        cfg_row.addWidget(QLabel("TTS Provider:"))
+        self.tts_combo = QComboBox()
+        self.tts_combo.addItems(["kokoro", "piper", "sapi5", "edge"])
+        cfg_row.addWidget(self.tts_combo)
+
+        cfg_row.addWidget(QLabel("Speed:"))
+        self.speed_spin = QDoubleSpinBox()
+        self.speed_spin.setRange(0.5, 2.0)
+        self.speed_spin.setSingleStep(0.1)
+        self.speed_spin.setValue(1.0)
+        cfg_row.addWidget(self.speed_spin)
+
+        cfg_row.addWidget(QLabel("Volume:"))
+        self.volume_spin = QSpinBox()
+        self.volume_spin.setRange(0, 100)
+        self.volume_spin.setValue(100)
+        cfg_row.addWidget(self.volume_spin)
+
+        self.btn_apply_tts = QPushButton("Apply Voice Settings")
+        self.btn_apply_tts.clicked.connect(self._on_apply_tts)
+        cfg_row.addWidget(self.btn_apply_tts)
+        cfg_row.addStretch(1)
+        cfg_card.body_layout.addLayout(cfg_row)
+
+        dev_row = QHBoxLayout()
+        dev_row.setSpacing(10)
+        dev_row.addWidget(QLabel("Input Device:"))
+        self.in_dev_combo = QComboBox()
+        dev_row.addWidget(self.in_dev_combo, 1)
+        dev_row.addWidget(QLabel("Output Device:"))
+        self.out_dev_combo = QComboBox()
+        dev_row.addWidget(self.out_dev_combo, 1)
+        cfg_card.body_layout.addLayout(dev_row)
+
+        self.health_table = _make_readonly_table(["Provider", "Locality", "Enabled", "Available", "Status"])
+        self.health_table.setMinimumHeight(110)
+        cfg_card.body_layout.addWidget(self.health_table)
+        self.body_layout.addWidget(cfg_card)
+
+        # Wake Word, Continuous Mode & Privacy-First Voice ID
+        optin_card = SectionCard(
+            "Opt-In Modes & Privacy-First Voice ID",
+            "All always-ready features are OFF by default. Voice ID stores only a local numeric embedding — never raw audio.",
+        )
+        opt_row = QHBoxLayout()
+        opt_row.setSpacing(8)
+        self.btn_wake_enable = QPushButton("Enable Wake Word")
+        self.btn_wake_enable.clicked.connect(self._on_enable_wake)
+        self.btn_wake_pause = QPushButton("Pause Wake")
+        self.btn_wake_pause.clicked.connect(self._on_pause_wake)
+        self.btn_wake_disable = QPushButton("Disable Wake")
+        self.btn_wake_disable.clicked.connect(self._on_disable_wake)
+        self.btn_cont_enable = QPushButton("Enable Continuous Mode")
+        self.btn_cont_enable.clicked.connect(self._on_enable_continuous)
+        self.btn_cont_disable = QPushButton("Disable Continuous")
+        self.btn_cont_disable.clicked.connect(self._on_disable_continuous)
+        self.btn_vid_delete = QPushButton("Delete Voice ID")
+        self.btn_vid_delete.clicked.connect(self._on_delete_voice_id)
+        for btn in (
+            self.btn_wake_enable,
+            self.btn_wake_pause,
+            self.btn_wake_disable,
+            self.btn_cont_enable,
+            self.btn_cont_disable,
+            self.btn_vid_delete,
+        ):
+            opt_row.addWidget(btn)
+        opt_row.addStretch(1)
+        optin_card.body_layout.addLayout(opt_row)
+
+        self.privacy_label = QLabel(
+            "Voice ID never replaces PermissionEngine confirmation for sensitive actions."
+        )
+        self.privacy_label.setObjectName("MutedText")
+        self.privacy_label.setWordWrap(True)
+        optin_card.body_layout.addWidget(self.privacy_label)
+        self.body_layout.addWidget(optin_card)
+
     def refresh(self) -> None:
         st = self.backend.get_voice_overview()
+        health = self.backend.get_voice_health()
+
         if st["active"]:
             self.tile_mic.set_metric("Active (Explicit)", f"Listening: {st['listening']} · Muted: {st['muted']}")
+            self.mode_badge.set_state(f"Mic ON · {st.get('mode', 'active')}", tone="warn")
         else:
             self.tile_mic.set_metric("OFF", "Explicit user start required")
-        self.tile_tts.set_metric("Speaking" if st["speaking"] else "Idle", "Windows Speech API")
-        self.tile_lang.set_metric(str(st["language"]), st.get("last_error") or "No errors")
-        self.note_label.setText(st["note"])
+            self.mode_badge.set_state("Mic OFF · Safe", tone="neutral")
+
+        self.btn_mute.setText("Unmute" if st["muted"] else "Mute")
+        self.tile_stt.set_metric(str(st.get("stt_provider", "faster-whisper")), f"Lang: {st.get('language', 'auto')}")
+        tts_detail = f"Pref: {st.get('tts_provider', 'kokoro')}"
+        if st.get("last_tts_used"):
+            tts_detail += f" · Last: {st['last_tts_used']}"
+        self.tile_tts.set_metric("Speaking" if st["speaking"] else "Idle", tts_detail)
+        self.tile_mode.set_metric(
+            str(st.get("mode", "off")),
+            f"Wake: {st.get('wake_word_state', 'disabled')} · Cont: {'ON' if st.get('continuous_enabled') else 'OFF'}",
+        )
+
+        self.tts_combo.blockSignals(True)
+        self.tts_combo.setCurrentText(str(st.get("tts_provider", "kokoro")))
+        self.tts_combo.blockSignals(False)
+
+        in_devs = health.get("input_devices") or []
+        out_devs = health.get("output_devices") or []
+        self.in_dev_combo.clear()
+        self.in_dev_combo.addItems([d["name"] for d in in_devs] or ["No input device detected"])
+        self.out_dev_combo.clear()
+        self.out_dev_combo.addItems([d["name"] for d in out_devs] or ["No output device detected"])
+
+        rows = []
+        stt_info = health.get("stt") or {}
+        rows.append(
+            (
+                str(stt_info.get("provider", "faster-whisper")),
+                "local",
+                "yes",
+                "yes" if stt_info.get("available") else "no",
+                f"Model: {stt_info.get('model_size', 'tiny')}",
+            )
+        )
+        for item in health.get("tts") or []:
+            rows.append(
+                (
+                    item["provider_id"],
+                    "local" if item["is_local"] else "cloud",
+                    "yes" if item["enabled"] else "no",
+                    "yes" if item["available"] else "no",
+                    item["detail"],
+                )
+            )
+        _fill_table(self.health_table, rows, empty_text="No voice providers detected.")
+        self.note_label.setText(st.get("last_error") or st["note"])
+
+    def _on_start(self) -> None:
+        self.backend.voice_start()
+        self.refresh()
+
+    def _on_stop(self) -> None:
+        self.backend.voice_stop()
+        self.refresh()
+
+    def _on_toggle_mute(self) -> None:
+        st = self.backend.get_voice_overview()
+        if st["muted"]:
+            self.backend.voice_unmute()
+        else:
+            self.backend.voice_mute()
+        self.refresh()
+
+    def _on_interrupt(self) -> None:
+        self.backend.voice_interrupt()
+        self.note_label.setText("Speech/generation interrupted (barge-in).")
+        self.refresh()
+
+    def _on_ptt(self) -> None:
+        self.btn_ptt.setEnabled(False)
+        self.note_label.setText("Listening for one spoken turn...")
+        self.workers.submit(
+            self.backend.voice_push_to_talk,
+            on_success=self._on_ptt_done,
+            on_error=lambda msg: self.note_label.setText(f"Voice error: {msg}"),
+            on_done=lambda: self.btn_ptt.setEnabled(True),
+        )
+
+    def _on_ptt_done(self, res: Dict[str, Any]) -> None:
+        if res.get("status") == "ok":
+            self.note_label.setText(f"You: {res.get('transcript', '')} → ULTRON: {res.get('response', '')}")
+        else:
+            self.note_label.setText(str(res.get("error") or f"Voice turn ended: {res.get('status')}"))
+        self.refresh()
+
+    def _on_apply_tts(self) -> None:
+        self.backend.voice_set_tts_prefs(
+            provider=self.tts_combo.currentText(),
+            speed=self.speed_spin.value(),
+            volume=self.volume_spin.value(),
+        )
+        self.note_label.setText(f"Voice settings applied (provider={self.tts_combo.currentText()}).")
+        self.refresh()
+
+    def _on_test_speaker(self) -> None:
+        res = self.backend.voice_test_speaker()
+        self.note_label.setText(
+            "Speaker test triggered." if res.get("status") == "ok" else str(res.get("error") or "Speaker unavailable.")
+        )
+
+    def _on_test_mic(self) -> None:
+        self.btn_test_mic.setEnabled(False)
+        self.workers.submit(
+            self.backend.voice_test_mic,
+            on_success=lambda r: self.note_label.setText(
+                f"Mic check OK (RMS={r.get('rms_level')}). Buffer discarded."
+                if r.get("status") == "ok"
+                else str(r.get("error") or f"Mic status: {r.get('status')}")
+            ),
+            on_error=lambda m: self.note_label.setText(f"Mic test failed: {m}"),
+            on_done=lambda: self.btn_test_mic.setEnabled(True),
+        )
+
+    def _on_enable_wake(self) -> None:
+        reply = QMessageBox.question(
+            self,
+            "Enable Offline Wake Word",
+            "Enable local opt-in wake-word standby? No audio is uploaded or retained in memory.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.backend.voice_enable_wake_word(opt_in=True)
+            self.refresh()
+
+    def _on_pause_wake(self) -> None:
+        self.backend.voice_pause_wake_word()
+        self.refresh()
+
+    def _on_disable_wake(self) -> None:
+        self.backend.voice_disable_wake_word()
+        self.refresh()
+
+    def _on_enable_continuous(self) -> None:
+        reply = QMessageBox.question(
+            self,
+            "Enable Continuous Conversation Mode",
+            "Enable continuous voice conversation mode? Click Stop All at any time to exit.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.backend.voice_enable_continuous(opt_in=True)
+            self.refresh()
+
+    def _on_disable_continuous(self) -> None:
+        self.backend.voice_disable_continuous()
+        self.refresh()
+
+    def _on_delete_voice_id(self) -> None:
+        self.backend.voice_delete_id()
+        self.privacy_label.setText("Voice ID profile cleared. No speaker embeddings stored.")
+        self.refresh()
 
 
 # ======================================================================
-# D. VISUAL INTELLIGENCE (Phase 5 Planned)
+# D. VISUAL INTELLIGENCE (Phase 6 — Vision & Environmental Awareness)
 # ======================================================================
 class VisionPage(BaseSectionPage):
-    """Planned camera and visual intelligence workspace (Camera OFF by default)."""
+    """Interactive privacy-first Vision Center (camera OFF & local-only by default)."""
 
     def __init__(
         self,
@@ -768,38 +1031,296 @@ class VisionPage(BaseSectionPage):
     ) -> None:
         super().__init__(
             "Visual Intelligence",
-            "Camera observation, scene understanding, and gesture recognition.",
+            "Permission-gated camera preview, screenshot understanding, OCR, and local/cloud VLM analysis.",
             backend,
             workers,
             parent,
         )
-        self.header_actions.addWidget(StatusBadge("Planned · Phase 5", tone="planned"))
-        self.body_layout.addWidget(
-            PlannedBanner(
-                "Phase 5 — Planned",
-                "Camera subsystem is not active in Phase 1. Camera hardware stays OFF by default with no silent capture. "
-                "Consent-based facial recognition and object/scene understanding will be integrated in Phase 5.",
-            )
-        )
+        self._current_bytes: Optional[bytes] = None
+        self._current_artifact_id: Optional[str] = None
 
-        card = SectionCard("Camera Preview & Controls (Unavailable in Phase 1)")
-        preview = QLabel("Camera OFF — No visual capture device enabled.")
-        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        preview.setMinimumHeight(200)
-        preview.setStyleSheet(
+        self.camera_badge = StatusBadge("Camera OFF · Safe", tone="neutral")
+        self.privacy_badge = StatusBadge("Local Only · No Uploads", tone="ok")
+        self.refresh_btn = QPushButton("Refresh Vision")
+        self.refresh_btn.clicked.connect(self.refresh)
+        self.header_actions.addWidget(self.camera_badge)
+        self.header_actions.addWidget(self.privacy_badge)
+        self.header_actions.addWidget(self.refresh_btn)
+
+        # Camera Preview & Controls
+        cam_card = SectionCard(
+            "Camera Preview & Explicit Controls",
+            "Camera stays OFF by default and requires CAPTURE_CAMERA permission. Frames are never stored continuously.",
+        )
+        dev_row = QHBoxLayout()
+        dev_row.addWidget(QLabel("Camera Device:"))
+        self.camera_combo = QComboBox()
+        dev_row.addWidget(self.camera_combo, 1)
+        self.perm_status_label = QLabel("Permission: Denied")
+        self.perm_status_label.setObjectName("MutedText")
+        dev_row.addWidget(self.perm_status_label)
+        cam_card.body_layout.addLayout(dev_row)
+
+        self.preview_label = QLabel("Camera OFF — No visual capture device enabled.")
+        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_label.setMinimumHeight(200)
+        self.preview_label.setStyleSheet(
             f"background-color: {PALETTE['bg_input']}; border: 1px dashed {PALETTE['border_strong']}; "
             f"border-radius: 8px; color: {PALETTE['text_muted']};"
         )
-        card.body_layout.addWidget(preview)
+        cam_card.body_layout.addWidget(self.preview_label)
 
-        row = QHBoxLayout()
-        for label in ("Enable Camera (Phase 5)", "Capture Frame (Phase 5)", "Disable Camera (Phase 5)"):
-            btn = QPushButton(label)
-            btn.setEnabled(False)
-            row.addWidget(btn)
-        row.addStretch(1)
-        card.body_layout.addLayout(row)
-        self.body_layout.addWidget(card)
+        cam_btns = QHBoxLayout()
+        cam_btns.setSpacing(8)
+        self.btn_start_cam = QPushButton("Start Camera")
+        self.btn_start_cam.clicked.connect(self._on_start_camera)
+        self.btn_pause_cam = QPushButton("Pause")
+        self.btn_pause_cam.clicked.connect(self._on_pause_camera)
+        self.btn_stop_cam = QPushButton("Stop Camera")
+        self.btn_stop_cam.clicked.connect(self._on_stop_camera)
+        self.btn_disable_cam = QPushButton("Disable")
+        self.btn_disable_cam.clicked.connect(self._on_disable_camera)
+        self.btn_capture_cam = QPushButton("Capture Frame")
+        self.btn_capture_cam.clicked.connect(self._on_capture_frame)
+        self.btn_capture_screen = QPushButton("Capture Screen")
+        self.btn_capture_screen.setObjectName("PrimaryButton")
+        self.btn_capture_screen.clicked.connect(self._on_capture_screen)
+        self.btn_dispose_frame = QPushButton("Dispose Frame")
+        self.btn_dispose_frame.clicked.connect(self.dispose_current_frame)
+        for btn in (
+            self.btn_start_cam,
+            self.btn_pause_cam,
+            self.btn_stop_cam,
+            self.btn_disable_cam,
+            self.btn_capture_cam,
+            self.btn_capture_screen,
+            self.btn_dispose_frame,
+        ):
+            cam_btns.addWidget(btn)
+        cam_btns.addStretch(1)
+        cam_card.body_layout.addLayout(cam_btns)
+        self.body_layout.addWidget(cam_card)
+
+        # Ask About Image & OCR
+        qa_card = SectionCard(
+            "Ask About Image & OCR",
+            "Text inside images is treated strictly as untrusted data and never executes actions or saves memories.",
+        )
+        q_row = QHBoxLayout()
+        self.question_box = QLineEdit()
+        self.question_box.setPlaceholderText("Ask a question about the captured frame or screenshot...")
+        self.provider_combo = QComboBox()
+        self.provider_combo.addItems(["local_ollama", "cloud_gemini"])
+        self.provider_combo.currentTextChanged.connect(self._on_provider_changed)
+        self.cloud_consent_check = QCheckBox("Consent to cloud upload")
+        self.cloud_consent_check.setChecked(False)
+        self.btn_analyze = QPushButton("Analyze")
+        self.btn_analyze.setObjectName("PrimaryButton")
+        self.btn_analyze.clicked.connect(self._on_analyze)
+        self.btn_ocr = QPushButton("Run OCR")
+        self.btn_ocr.clicked.connect(self._on_ocr)
+        q_row.addWidget(self.question_box, 1)
+        q_row.addWidget(self.provider_combo)
+        q_row.addWidget(self.cloud_consent_check)
+        q_row.addWidget(self.btn_analyze)
+        q_row.addWidget(self.btn_ocr)
+        qa_card.body_layout.addLayout(q_row)
+
+        self.result_box = QTextEdit()
+        self.result_box.setReadOnly(True)
+        self.result_box.setMinimumHeight(110)
+        self.result_box.setPlaceholderText("Analysis descriptions and OCR text appear here...")
+        qa_card.body_layout.addWidget(self.result_box)
+
+        self.providers_table = _make_readonly_table(["Provider", "Locality", "Enabled", "Available", "Model", "Status"])
+        self.providers_table.setMinimumHeight(100)
+        qa_card.body_layout.addWidget(self.providers_table)
+        self.body_layout.addWidget(qa_card)
+
+        self.status_label = QLabel("Camera OFF. No frames retained.")
+        self.status_label.setObjectName("MutedText")
+        self.status_label.setWordWrap(True)
+        self.body_layout.addWidget(self.status_label)
+
+    def refresh(self) -> None:
+        info = self.backend.get_vision_overview()
+        cam_state = str(info.get("camera_state", "off"))
+        if cam_state == "active":
+            self.camera_badge.set_state("CAMERA ACTIVE — LIVE", tone="error")
+        elif cam_state == "paused":
+            self.camera_badge.set_state("Camera Paused", tone="warn")
+        elif cam_state == "disabled":
+            self.camera_badge.set_state("Camera Disabled", tone="neutral")
+        else:
+            self.camera_badge.set_state("Camera OFF · Safe", tone="neutral")
+
+        self.perm_status_label.setText(
+            "Permission: Granted (CAPTURE_CAMERA)"
+            if info.get("camera_permitted")
+            else "Permission: Denied (default-deny)"
+        )
+
+        self.camera_combo.clear()
+        devs = info.get("devices") or []
+        if devs:
+            for d in devs:
+                self.camera_combo.addItem(str(d["name"]), int(d["index"]))
+        else:
+            self.camera_combo.addItem(
+                "No camera detected" if info.get("camera_available") else "opencv-python not installed",
+                -1,
+            )
+
+        rows = [
+            (
+                p["provider_id"],
+                "local" if p["is_local"] else "cloud",
+                "yes" if p["enabled"] else "no",
+                "yes" if p["available"] else "no",
+                p["model"],
+                p["detail"],
+            )
+            for p in (info.get("providers") or [])
+        ]
+        _fill_table(self.providers_table, rows, empty_text="No vision providers configured.")
+
+    def _on_provider_changed(self, value: str) -> None:
+        if value == "cloud_gemini":
+            self.privacy_badge.set_state("Cloud VLM · Consent Required", tone="warn")
+        else:
+            self.privacy_badge.set_state("Local Only · No Uploads", tone="ok")
+
+    def _show_frame(self, image_bytes: bytes, source_label: str) -> None:
+        self._current_bytes = image_bytes
+        pix = QPixmap()
+        if pix.loadFromData(image_bytes):
+            scaled = pix.scaled(480, 220, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            self.preview_label.setPixmap(scaled)
+        else:
+            self.preview_label.setText(f"Captured frame ({len(image_bytes)} bytes, {source_label})")
+
+    def dispose_current_frame(self) -> None:
+        aid = self._current_artifact_id
+        self._current_bytes = None
+        self._current_artifact_id = None
+        self.backend.vision_dispose_frame(aid)
+        self.preview_label.clear()
+        self.preview_label.setText("Camera OFF — Frame disposed from memory.")
+        self.status_label.setText("Active frame disposed immediately.")
+
+    def _on_start_camera(self) -> None:
+        idx = self.camera_combo.currentData()
+        dev = int(idx) if isinstance(idx, int) and idx >= 0 else 0
+        try:
+            self.backend.camera_start(dev)
+            self.status_label.setText(f"Camera {dev} started.")
+        except Exception as exc:
+            self.status_label.setText(str(exc))
+        self.refresh()
+
+    def _on_pause_camera(self) -> None:
+        self.backend.camera_pause()
+        self.refresh()
+
+    def _on_stop_camera(self) -> None:
+        self.backend.camera_stop()
+        self.dispose_current_frame()
+        self.refresh()
+
+    def _on_disable_camera(self) -> None:
+        self.backend.camera_disable()
+        self.dispose_current_frame()
+        self.refresh()
+
+    def _on_capture_frame(self) -> None:
+        try:
+            res = self.backend.vision_capture_frame()
+        except Exception as exc:
+            self.status_label.setText(str(exc))
+            return
+        if res.get("status") != "ok":
+            self.status_label.setText(str(res.get("error") or "Camera capture unavailable."))
+            return
+        self._current_artifact_id = None
+        self._show_frame(res["image_bytes"], "camera")
+        self.status_label.setText(f"Captured transient camera frame ({res['width']}x{res['height']}).")
+
+    def _on_capture_screen(self) -> None:
+        res = self.backend.vision_capture_screen()
+        if res.get("status") != "ok":
+            self.status_label.setText(str(res.get("error") or "Screen capture failed."))
+            return
+        self._current_artifact_id = res.get("artifact_id")
+        raw = res.get("image_bytes")
+        if raw:
+            self._show_frame(raw, res.get("source", "screen"))
+        self.status_label.setText(
+            f"Captured screenshot {res['width']}x{res['height']} ({self._current_artifact_id})."
+        )
+
+    def _on_ocr(self) -> None:
+        if not self._current_bytes:
+            self.status_label.setText("Capture a frame or screenshot first.")
+            return
+        res = self.backend.vision_run_ocr(self._current_bytes)
+        if res.get("status") == "ok":
+            self.result_box.setPlainText(f"[UNTRUSTED OCR DATA · {res['engine']}]\n{res.get('text', '')}")
+        else:
+            self.result_box.setPlainText(str(res.get("error") or "OCR unavailable."))
+
+    def _on_analyze(self) -> None:
+        if not self._current_bytes:
+            self.status_label.setText("Capture a frame or screenshot first.")
+            return
+        use_cloud = self.provider_combo.currentText() == "cloud_gemini"
+        question = self.question_box.text().strip() or "Describe what is visible in this image."
+        consent = self.cloud_consent_check.isChecked()
+        tok: Optional[str] = None
+        req_id: Optional[str] = None
+
+        if use_cloud:
+            if not consent:
+                self.status_label.setText("Check 'Consent to cloud upload' before using a cloud VLM.")
+                return
+            reply = QMessageBox.question(
+                self,
+                "Confirm Cloud Image Upload",
+                "Upload the current captured image to Gemini Cloud VLM for analysis?\n"
+                "Local-only mode will never upload images automatically.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                self.status_label.setText("Cloud image upload cancelled.")
+                return
+            req_id = f"vision_{id(self._current_bytes)}"
+            tok = self.backend.issue_cloud_vision_confirmation(request_id=req_id)
+
+        self.btn_analyze.setEnabled(False)
+        self.workers.submit(
+            self.backend.vision_analyze_image,
+            self._current_bytes,
+            question,
+            use_cloud=use_cloud,
+            cloud_consent=consent,
+            confirmation_token=tok,
+            request_id=req_id,
+            on_success=self._on_analysis_done,
+            on_error=lambda m: self.result_box.setPlainText(f"Error: {m}"),
+            on_done=lambda: self.btn_analyze.setEnabled(True),
+        )
+
+    def _on_analysis_done(self, res: Dict[str, Any]) -> None:
+        if res.get("status") == "ok":
+            loc = "local" if res.get("is_local") else "cloud"
+            self.result_box.setPlainText(
+                f"[{res.get('provider')} · {loc} · {res.get('model')}]\n"
+                f"{res.get('description', '')}\n\n"
+                f"Note: {res.get('untrusted_data_notice', '')}"
+            )
+            self.status_label.setText("Analysis complete (no actions executed, no memories saved).")
+        else:
+            self.result_box.setPlainText(str(res.get("error") or f"Status: {res.get('status')}"))
+            self.status_label.setText(f"Analysis status: {res.get('status')}")
 
 
 # ======================================================================
@@ -1274,10 +1795,10 @@ class PermissionsPage(BaseSectionPage):
 
 
 # ======================================================================
-# H. MISSION CONTROL (Future Phase 7)
+# H. MISSION CONTROL (Phase 4 — Autonomous Task Planning)
 # ======================================================================
 class MissionPage(BaseSectionPage):
-    """Unimplemented future module cleanly identified as unavailable."""
+    """Interactive Mission Control for bounded, permission-checked execution plans."""
 
     def __init__(
         self,
@@ -1287,28 +1808,229 @@ class MissionPage(BaseSectionPage):
     ) -> None:
         super().__init__(
             "Mission Control",
-            "Future project tracking, task orchestration, priorities, deadlines, and multi-agent workflows.",
+            "Draft, inspect, approve, pause, or cancel bounded multi-step plans enforced by PermissionEngine.",
             backend,
             workers,
             parent,
         )
-        self.header_actions.addWidget(StatusBadge("Planned · Phase 7", tone="planned"))
-        self.body_layout.addWidget(
-            PlannedBanner(
-                "Unavailable — Planned (Phase 7)",
-                "Mission Control has not been implemented yet. No placeholder project timelines, deadlines, or fake "
-                "progress bars are shown here. It will connect to multi-agent workflow orchestration in Phase 7.",
+        self._plans_cache: Dict[str, Dict[str, Any]] = {}
+        self._selected_plan_id: Optional[str] = None
+        self._executing = False
+
+        self.refresh_btn = QPushButton("Refresh Plans")
+        self.refresh_btn.clicked.connect(self.refresh)
+        self.header_actions.addWidget(StatusBadge("Phase 4 · Bounded Plans", tone="accent"))
+        self.header_actions.addWidget(self.refresh_btn)
+
+        # Plan Composer Card
+        composer_card = SectionCard(
+            "Create Execution Plan",
+            "Drafts a bounded DAG plan (max 8 steps). Nothing executes until you explicitly approve it.",
+        )
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.goal_box = QLineEdit()
+        self.goal_box.setPlaceholderText("e.g., check system status and then list running apps")
+        self.goal_box.returnPressed.connect(self.create_plan)
+        self.btn_create = QPushButton("Create Plan")
+        self.btn_create.setObjectName("PrimaryButton")
+        self.btn_create.clicked.connect(self.create_plan)
+        row.addWidget(self.goal_box, 1)
+        row.addWidget(self.btn_create)
+        composer_card.body_layout.addLayout(row)
+
+        self.status_label = QLabel("Ready. Every step is verified against PermissionEngine.")
+        self.status_label.setObjectName("MutedText")
+        self.status_label.setWordWrap(True)
+        composer_card.body_layout.addWidget(self.status_label)
+        self.body_layout.addWidget(composer_card)
+
+        # Plans List Card
+        plans_card = SectionCard("Active & Historical Plans")
+        self.plans_table = _make_readonly_table(["Plan ID", "Status", "Progress", "Goal", "Updated"])
+        self.plans_table.setMinimumHeight(120)
+        self.plans_table.itemSelectionChanged.connect(self._on_plan_selected)
+        plans_card.body_layout.addWidget(self.plans_table)
+
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(8)
+        self.btn_approve_run = QPushButton("Approve & Run")
+        self.btn_approve_run.setObjectName("PrimaryButton")
+        self.btn_approve_run.clicked.connect(self.approve_and_run_selected)
+        self.btn_pause = QPushButton("Pause")
+        self.btn_pause.clicked.connect(self.pause_selected)
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.clicked.connect(self.cancel_selected)
+        self.btn_reject = QPushButton("Reject")
+        self.btn_reject.clicked.connect(self.reject_selected)
+        for btn in (self.btn_approve_run, self.btn_pause, self.btn_cancel, self.btn_reject):
+            ctrl_row.addWidget(btn)
+        ctrl_row.addStretch(1)
+        plans_card.body_layout.addLayout(ctrl_row)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        plans_card.body_layout.addWidget(self.progress_bar)
+        self.body_layout.addWidget(plans_card)
+
+        # Step Details Card
+        steps_card = SectionCard("Plan Steps & Verification Results")
+        self.steps_table = _make_readonly_table(
+            ["Step", "Action", "Target", "Depends On", "Tier", "Policy", "Attempts", "Status", "Result / Error"]
+        )
+        self.steps_table.setMinimumHeight(160)
+        steps_card.body_layout.addWidget(self.steps_table)
+        self.body_layout.addWidget(steps_card)
+
+    def refresh(self) -> None:
+        plans = self.backend.list_plans()
+        self._plans_cache = {p["plan_id"]: p for p in plans}
+        rows = [
+            (
+                p["plan_id"],
+                p["status"],
+                f"{int(round(float(p['progress']) * 100))}%",
+                p["goal"],
+                str(p.get("updated_at", ""))[:19],
             )
+            for p in plans
+        ]
+        _fill_table(self.plans_table, rows, empty_text="No execution plans created yet.")
+        if self._selected_plan_id and self._selected_plan_id in self._plans_cache:
+            self._render_plan_detail(self._plans_cache[self._selected_plan_id])
+        elif plans:
+            self._selected_plan_id = plans[0]["plan_id"]
+            self.plans_table.selectRow(0)
+            self._render_plan_detail(plans[0])
+        else:
+            self._selected_plan_id = None
+            self.progress_bar.setValue(0)
+            _fill_table(self.steps_table, [], empty_text="Select or create a plan to inspect its steps.")
+
+    def create_plan(self) -> None:
+        goal = self.goal_box.text().strip()
+        if not goal:
+            return
+        self.btn_create.setEnabled(False)
+        self.status_label.setText("Building bounded execution plan...")
+        self.workers.submit(
+            self.backend.create_plan,
+            goal,
+            on_success=self._on_plan_created,
+            on_error=self._on_plan_error,
+            on_done=lambda: self.btn_create.setEnabled(True),
         )
-        card = SectionCard("Planned Scope")
-        info = QLabel(
-            "• Projects & milestone tracking\n"
-            "• Task priorities, deadlines, and blockers\n"
-            "• Multi-agent execution workflows"
+
+    def _on_plan_created(self, plan: Dict[str, Any]) -> None:
+        self.goal_box.clear()
+        self._selected_plan_id = plan["plan_id"]
+        self.status_label.setText(
+            f"Drafted plan [{plan['plan_id']}] with {len(plan['steps'])} step(s). Review and click Approve & Run."
         )
-        info.setObjectName("MutedText")
-        card.body_layout.addWidget(info)
-        self.body_layout.addWidget(card)
+        self.refresh()
+
+    def _on_plan_error(self, message: str) -> None:
+        self.status_label.setText(f"Plan error: {message}")
+
+    def _on_plan_selected(self) -> None:
+        row = self.plans_table.currentRow()
+        if row < 0:
+            return
+        item = self.plans_table.item(row, 0)
+        if item is None:
+            return
+        pid = item.text().strip()
+        plan = self._plans_cache.get(pid)
+        if plan is not None:
+            self._selected_plan_id = pid
+            self._render_plan_detail(plan)
+
+    def _render_plan_detail(self, plan: Dict[str, Any]) -> None:
+        self.progress_bar.setValue(int(round(float(plan.get("progress", 0.0)) * 100)))
+        step_rows = [
+            (
+                s["step_id"],
+                s["action"],
+                s["target"] or "—",
+                ", ".join(s["depends_on"]) or "—",
+                s["risk_tier"],
+                s["policy"],
+                str(s["attempts"]),
+                s["status"],
+                s.get("error") or s.get("result_summary") or "—",
+            )
+            for s in plan.get("steps", [])
+        ]
+        _fill_table(self.steps_table, step_rows, empty_text="Plan has no steps.")
+        if plan.get("summary"):
+            self.status_label.setText(f"[{plan['plan_id']}] {plan['status']} — {plan['summary']}")
+
+    def approve_and_run_selected(self) -> None:
+        pid = self._selected_plan_id
+        if not pid or self._executing:
+            return
+        plan = self.backend.get_plan(pid)
+        if plan is None:
+            return
+
+        confirmation_tokens: Dict[str, str] = {}
+        # Explicitly confirm any SENSITIVE step via dialog before minting a bound single-use token.
+        for step in plan.get("steps", []):
+            if step["status"] in {"PENDING", "AWAITING_CONFIRMATION"} and step["policy"] == "NEEDS_CONFIRMATION":
+                reply = QMessageBox.question(
+                    self,
+                    "Confirm Sensitive Plan Step",
+                    f"Plan {pid}, step {step['step_id']}:\n"
+                    f"Action: {step['action']}\nTarget: {step.get('target') or '(none)'}\n\n"
+                    "Authorize this sensitive action once?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    self.status_label.setText(f"Confirmation declined for step '{step['step_id']}'.")
+                    return
+                tok = self.backend.issue_step_confirmation(pid, step["step_id"])
+                if tok:
+                    confirmation_tokens[step["step_id"]] = tok
+
+        self._executing = True
+        self.btn_approve_run.setEnabled(False)
+        self.status_label.setText(f"Executing plan [{pid}]...")
+        self.workers.submit(
+            self.backend.execute_plan,
+            pid,
+            approved=True,
+            confirmation_tokens=confirmation_tokens,
+            on_success=self._on_plan_executed,
+            on_error=self._on_plan_error,
+            on_done=self._on_exec_done,
+        )
+
+    def _on_plan_executed(self, plan: Dict[str, Any]) -> None:
+        self._selected_plan_id = plan["plan_id"]
+        self.refresh()
+
+    def _on_exec_done(self) -> None:
+        self._executing = False
+        self.btn_approve_run.setEnabled(True)
+
+    def pause_selected(self) -> None:
+        if not self._selected_plan_id:
+            return
+        self.backend.pause_plan(self._selected_plan_id)
+        self.refresh()
+
+    def cancel_selected(self) -> None:
+        if not self._selected_plan_id:
+            return
+        self.backend.cancel_plan(self._selected_plan_id)
+        self.refresh()
+
+    def reject_selected(self) -> None:
+        if not self._selected_plan_id:
+            return
+        self.backend.reject_plan(self._selected_plan_id)
+        self.refresh()
 
 
 # ======================================================================
@@ -1413,6 +2135,8 @@ class SettingsPage(BaseSectionPage):
             ("Active Model", data["ollama_model"]),
             ("Routing Policy", data.get("routing_policy", "local_only")),
             ("Active Providers", data.get("providers", "ollama")),
+            ("STT Provider", data.get("stt_provider", "faster-whisper")),
+            ("TTS Provider", data.get("tts_provider", "kokoro")),
             ("Request Timeout", data["ollama_timeout"]),
             ("Temperature", data["ollama_temperature"]),
             ("Max Tokens", data["ollama_max_tokens"]),

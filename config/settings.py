@@ -50,5 +50,22 @@ class Settings(BaseSettings):
     omniroute_base_url: str = "http://127.0.0.1:20128/v1"
     omniroute_model: str = "ultron-free/nemotron-nano"
 
+    # Voice Intelligence v2 (mic, wake word, Voice ID & cloud TTS are OFF/opt-in by default)
+    stt_provider: str = "faster-whisper"
+    stt_model_size: str = "tiny"
+    tts_provider: str = "kokoro"
+    piper_model_path: str = ""
+    edge_tts_enabled: bool = False
+    edge_tts_cloud_consent: bool = False
+    wake_word_enabled: bool = False
+    voice_id_enabled: bool = False
+    voice_id_threshold: float = 0.78
+    voice_barge_in_enabled: bool = True
+
+    # Vision & Environmental Awareness (camera & cloud VLM strictly OFF/consent-gated by default)
+    vision_local_model: str = "qwen2.5vl:3b"
+    vision_cloud_enabled: bool = False
+    vision_cloud_consent: bool = False
+
     # Pydantic v2 configuration – ensures the env prefix is applied.
     model_config = ConfigDict(env_prefix="ULTRON_")

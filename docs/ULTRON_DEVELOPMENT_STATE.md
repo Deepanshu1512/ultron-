@@ -1,8 +1,8 @@
 # ULTRON Development State
 
-Last updated: 2026-12-21  
-Active Phase: **Evolution Phase 3 — Streaming Chat, Native Neural Orb, Dual Themes & Desktop UI v2 (Completed)**  
-Next Phase: **Evolution Phase 4 — Autonomous Task Planning & Bounded Execution**  
+Last updated: 2026-12-24  
+Active Phase: **Evolution Phase 6 — Vision & Environmental Awareness (Completed)**  
+Next Phase: **Evolution Phase 7 — Advanced PC Automation v2 & Extensible Tool Registry**  
 Primary Platform: Windows 11 · Python 3.12 · 16 GB RAM · Local Ollama (`qwen2.5-coder:3b`)
 
 ---
@@ -144,7 +144,7 @@ interface/desktop_ui/
   - `7894a08` — `feat(core): complete CLI, persistent memory, voice, automation, and permissions`
   - `f14e1b8` — `chore: configure .gitignore, untrack generated artifacts, and add .env.example`
   - `03e7883` — `Add files via upload` (preserved upstream history)
-- **Last Verified Test Results**: `169 passed, 0 failed` (`pytest -p no:cacheprovider -q --tb=short` with `QT_QPA_PLATFORM=offscreen`, 0 deprecation warnings)
+- **Last Verified Test Results**: `189 passed, 0 failed` (`pytest -p no:cacheprovider -q --tb=short` with `QT_QPA_PLATFORM=offscreen`, 0 deprecation warnings)
 - **Implemented Milestones**:
   - Milestones 1–5: Core Orchestrator, LLM Manager (`httpx`), Interactive Terminal, Persistent SQLite Memory, Local-First Voice Intelligence
   - Milestones 6 / 6.1 / 6.2 + Hotfix: Screen/Mouse/Keyboard/App/File Automation, Natural-Language Routing, Persistent Permission Store, One-Time Target Validation & Normalization
@@ -171,15 +171,40 @@ interface/desktop_ui/
     - Upgraded `interface/desktop_ui/main_window.py` to bridge `RuntimeEventBus` → `NeuralOrbWidget` safely onto the Qt main thread, support live `switch_theme()`/`toggle_theme()`, clean orb timer/sub teardown, and reconciled sidebar phase badges (`Mission Control P4`, `Voice Center P5`, `Visual Intelligence P6`)
     - Added `tests/test_desktop_ui_v2.py` (4 headless Qt tests covering dual themes, orb event sync & render, streaming fallback badge + inline memory approval, Stop cancellation, Memory Center CRUD/deny/FTS5 search, and live Settings policy switch)
     - Verified CLI & Desktop smoke checks against isolated temp DB/log; production `ultron.db` untouched
+  - **Evolution Phase 4 — Autonomous Task Planning & Bounded Execution (Completed, 2026-12-24)**:
+    - Implemented `brain/decision_engine.py` (`DecisionEngine`, `IntentKind`, `DecisionResult`) classifying casual chat, memory queries, single actions, multi-step goals, and ambiguous clarification requests with permission/confirmation gap detection
+    - Implemented `brain/planner.py` (`TaskPlanner`, `ExecutionPlan`, `PlanStep`, `PlanStatus`, `StepStatus`, `StepPolicy`, `topological_order`) with deterministic offline decomposition, optional strict-JSON LLM drafting constrained to registered `Action`s, Kahn's DAG cycle detection, hard bounds (`max_steps=8`, `max_retries=2`, `max_wall_time=120s`, `depth=0` prohibiting recursion), and `PermissionEngine`-authoritative policy annotation
+    - Implemented `core/plan_executor.py` (`PlanExecutor`) with SQLite persistence (`execution_plans` + `plan_steps` in `ultron.db`), unapproved-DRAFT blocking, topological execution, bound single-use `confirmation_token` pauses (`AWAITING_CONFIRMATION`) for `SENSITIVE` steps, post-action verification (`status=="success"` AND `verified is True`), bounded retries for recoverable failures only, pause/resume/reject/cancel controls, prompt-injection isolation, and `RuntimeEventBus` phase/task updates
+    - Wired `decision_engine`, `planner`, and `plan_executor` into `core/orchestrator.py` and added thread-safe plan/confirmation helpers in `interface/desktop_ui/backend.py`
+    - Replaced `MissionPage` placeholder in `interface/desktop_ui/views.py` with live interactive **Mission Control** (goal composer, plans list, progress bar, step details, Approve & Run w/ confirmation dialog, Pause, Cancel, Reject)
+    - Added `/plan` CLI group (`create`, `list`, `show`, `run`/`approve`, `reject`, `pause`, `cancel`) with interactive confirmation in `interface/terminal.py`
+    - Added `tests/test_phase4_planning.py` (8 comprehensive tests covering decision classification, DAG/security bounds, LLM JSON validation, dependency order, unapproved draft rejection, SQLite reload persistence, denial/dependent-skip, sensitive confirmation pause/resume, retry recovery, prompt-injection isolation, unverified failure, pause/reject/cancel, CLI `/plan`, and Mission Control UI)
+    - Verified CLI & Desktop smoke checks against isolated temp DB/log; production `ultron.db` untouched
+  - **Evolution Phase 5 — Voice Intelligence v2 (Completed, 2026-12-24)**:
+    - Created `voice/tts_providers.py`: `KokoroTTSEngine` (preferred local neural), `PiperTTSEngine` (alternative local neural w/ explicit `.onnx` path), `Sapi5AdapterEngine` (built-in local Windows fallback), optional `EdgeTTSEngine` (disabled by default, requires `enabled=True` AND `cloud_consent=True`), `TTSProviderRouter` (graceful local fallback Kokoro → Piper → SAPI5, never falls back silently to cloud), and `format_text_for_speech()`
+    - Created `voice/wake_and_id.py`: safe `list_audio_devices()` helper, opt-in `WakeWordController` + `OpenWakeWordDetector` (disabled by default, zero background audio retention), and privacy-first local `SpeakerVerifier` (explicit opt-in, stores normalized numeric embedding vector JSON only — never raw audio, fails closed on missing/mismatch/zero/uncertain confidence, delete/reset controls, never bypasses `PermissionEngine`)
+    - Upgraded `voice/conversation.py`: `VoiceMode` (`off`/`push_to_talk`/`wake_word`/`continuous`), extended backward-compatible `VoiceStatus`, `interrupt()` / `check_barge_in()`, explicit opt-in wake word & continuous mode, Voice ID fail-closed gate on `process_audio_turn()`, audio buffer disposal in `finally`, `test_speaker()` / `test_microphone()`, `RuntimeEventBus` voice/phase events, and `build_voice_manager()` factory (mic OFF by default)
+    - Extended `config/settings.py` and `.env.example` with voice provider & opt-in defaults
+    - Wired `build_voice_manager()` into `interface/desktop.py`, added voice control/health methods in `interface/desktop_ui/backend.py`, replaced `VoicePage` placeholder with interactive **Voice Center** (preserving Steel Cyan & Crimson Core themes), added STT/TTS rows in `SettingsPage`, and extended CLI `/voice` with `interrupt`, `providers`, `devices`, and `tts <provider>` (fixing backward compatibility with legacy `VoiceStatus` stubs)
+    - Added `tests/test_phase5_voice.py` (6 comprehensive test functions covering TTS fallback/consent, spoken formatting, barge-in & mic denial, wake word/continuous opt-in, Voice ID privacy/fail-closed/delete/no-permission-bypass/no-auto-memory, and Voice Center UI + dual themes)
+    - Note on optional dependencies in current `.venv`: `onnxruntime`, `sounddevice`, `faster-whisper`, and `numpy` are installed; `kokoro`, `piper`, `edge-tts`, and `openwakeword` are NOT installed (zero auto-downloads performed; Windows SAPI5 acts as active local fallback)
+    - Verified CLI & Desktop smoke checks, log check (no secrets/audio), and production `ultron.db` intact
+  - **Evolution Phase 6 — Vision & Environmental Awareness (Completed, 2026-12-24)**:
+    - Added `Action.CAPTURE_CAMERA` (`CONTROLLED`, default-deny) and `Action.ANALYZE_IMAGE_CLOUD` (`SENSITIVE`, requires grant + fresh bound confirmation token) in `core/permissions.py`
+    - Implemented `perception/camera.py` (`CameraController`, `OpenCVCameraBackend` lazy-imported, `CameraState`, `list_camera_devices`) — OFF by default, explicit `CAPTURE_CAMERA` check, immediate handle release on stop/disable/close, zero continuous frame storage, no raw bytes emitted on `RuntimeEventBus`
+    - Implemented `perception/screen.py` (`ScreenPerceptionService` reusing `ExecutionEngine` + `ScreenshotCache`) and `perception/ocr.py` (`OCRService` + lazy `TesseractOCRBackend` marking extracted text strictly as untrusted data)
+    - Implemented `perception/vision.py` (`OllamaVisionProvider` local `/api/chat` w/ no auto-download, `GeminiCloudVisionProvider` disabled by default w/ header key & no secret in `repr()`, and `VisionAnalyzer` enforcing explicit cloud consent + bound confirmation, NO silent cloud fallback, `<UNTRUSTED_OCR_DATA>` prompt-injection framing, secret redaction, and explicit frame disposal)
+    - Implemented `perception/environment.py` (`EnvironmentObserver` read-only snapshot via `ExecutionEngine`)
+    - Wired camera, screen, vision, and environment into `core/orchestrator.py`, `interface/desktop.py` (clean teardown), `interface/desktop_ui/backend.py`, replaced `VisionPage` placeholder in `interface/desktop_ui/views.py` with interactive **Vision Center** (preserving Steel Cyan & Crimson Core themes), added `/vision` CLI commands (`status`, `providers`, `screen`, `clear`), and extended `config/settings.py` + `.env.example`
+    - Added `tests/test_phase6_vision.py` (6 comprehensive tests covering camera permission denial & cleanup, Ollama VLM health/chat, cloud consent & NO silent fallback, OCR redaction & prompt-injection isolation, frame disposal, `EnvironmentObserver` permissions, and Vision Center UI + dual themes)
+    - Note on optional dependencies in current `.venv`: `PIL` and `mss` are installed; `cv2` (`opencv-python`) and `pytesseract` are NOT installed (zero auto-downloads/installs performed; honestly reported as unavailable)
+    - Verified CLI & Desktop smoke checks, log check (no image data/secrets), and production `ultron.db` intact
 - **Approved Roadmap Decisions (2026-12-21)**:
   - **AI Providers (Phase 1)**: OpenRouter (primary cloud), Gemini API (additional cloud), Ollama (local & fallback), optional OmniRoute loopback (`127.0.0.1:20128`)
   - **UI Themes & Orb (Phase 3)**: Steel Cyan (default) + Crimson Core theme toggle; native PySide6 `QPainter` animated neural orb
   - **Voice TTS (Phase 5)**: Local offline neural TTS (Kokoro or Piper), Windows SAPI5 fallback, optional Edge Neural TTS
   - **Vision (Phase 6)**: Lightweight local VLM + optional consent-gated cloud VLM fallback; camera/screen strictly permission-controlled
 - **Pending Work**:
-  - Evolution Phase 4 — Bounded Task Planner & Autonomous Execution (`PlanExecutor`)
-  - Evolution Phase 5 — Voice Intelligence v2 (Kokoro/Piper, Wake Word, Voice ID, Barge-In, Continuous Mode)
-  - Evolution Phase 6 — Vision & Environmental Awareness (Local/Cloud VLM, Opt-in Camera)
   - Evolution Phase 7 — Advanced PC Automation & Extensible Tool Registry
   - Evolution Phase 8 — Personality, Mini-HUD, Docs & Packaging
 
