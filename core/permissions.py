@@ -61,6 +61,10 @@ class Action(Enum):
     KEYBOARD_CONTROL = auto()
     WRITE_WORKSPACE_FILES = auto()
     COPY_MOVE_FILES = auto()
+    CAPTURE_CAMERA = auto()
+    WINDOW_CONTROL = auto()
+    CLIPBOARD_WRITE = auto()
+    BROWSER_AUTOMATION = auto()
 
     # SENSITIVE - require explicit grant AND fresh bound confirmation per execution
     OVERWRITE_FILE = auto()
@@ -72,6 +76,8 @@ class Action(Enum):
     MAKE_CALL = auto()
     ACCOUNT_CREATE = auto()
     EXTERNAL_AUTOMATION = auto()
+    ANALYZE_IMAGE_CLOUD = auto()
+    CLIPBOARD_READ = auto()
 
 
 @dataclass(frozen=True)
@@ -144,6 +150,10 @@ class PermissionEngine:
         Action.KEYBOARD_CONTROL,
         Action.WRITE_WORKSPACE_FILES,
         Action.COPY_MOVE_FILES,
+        Action.CAPTURE_CAMERA,
+        Action.WINDOW_CONTROL,
+        Action.CLIPBOARD_WRITE,
+        Action.BROWSER_AUTOMATION,
     }
 
     _sensitive_actions = {
@@ -156,6 +166,8 @@ class PermissionEngine:
         Action.MAKE_CALL,
         Action.ACCOUNT_CREATE,
         Action.EXTERNAL_AUTOMATION,
+        Action.ANALYZE_IMAGE_CLOUD,
+        Action.CLIPBOARD_READ,
     }
 
     _target_scoped_actions = {
@@ -168,6 +180,8 @@ class PermissionEngine:
         Action.SEND_EMAIL,
         Action.MAKE_CALL,
         Action.ACCOUNT_CREATE,
+        Action.WINDOW_CONTROL,
+        Action.BROWSER_AUTOMATION,
     }
 
     DEFAULT_TEMPORARY_SECONDS = 3600.0
@@ -354,10 +368,15 @@ class PermissionEngine:
                     else:
                         self._user_grants.pop(action, None)
                     if self._store is not None:
-                        # Update store if permanent grant for that target was removed.
-                        perm_remaining = [g for g in remaining if g.grant_type == GrantType.PERMANENT]
+                        # Remove only the revoked target's persisted permanent grant.
+                        perm_remaining = [
+                            g
+                            for g in remaining
+                            if g.grant_type == GrantType.PERMANENT
+                            and (self._normalize_target(action, g.target) if g.target is not None else None) == clean_target
+                        ]
                         if not perm_remaining:
-                            self._store.delete_grant(action.name)
+                            self._store.delete_grant(action.name, target=clean_target)
 
             if changed:
                 self._audit(

@@ -642,3 +642,170 @@ def test_natural_language_tool_failures_and_revoked_permissions(tmp_path, monkey
     assert revoked_res["status"] == "FAILED"
     assert "Permission denied for READ_SYSTEM_INFO" in revoked_res["error"]
     assert llm.prompts == []
+
+
+def test_application_manager_h4_strict_allowlist_and_arg_validation(tmp_path):
+    """Regression suite proving H4: no interpreters, shells, untrusted paths, or unsafe args."""
+    import os
+    from system.application_manager import (
+        ALLOWED_EXECUTABLE_NAMES,
+        BLOCKED_EXECUTABLES,
+        DEFAULT_APP_REGISTRY,
+        _safe_subprocess_env,
+    )
+
+    backend = FakeProcessBackend()
+    apps = ApplicationManager(backend=backend)
+
+    # 1. Default registry must NOT expose terminal/cmd/shell aliases or .cmd shims.
+    assert "terminal" not in DEFAULT_APP_REGISTRY
+    for key, cands in DEFAULT_APP_REGISTRY.items():
+        for cand in cands:
+            low = cand.lower()
+            assert not low.endswith((".cmd", ".bat", ".ps1", ".vbs"))
+            assert Path(low).name not in BLOCKED_EXECUTABLES
+    assert "cmd.exe" in BLOCKED_EXECUTABLES
+    assert "powershell.exe" in BLOCKED_EXECUTABLES
+    assert "python.exe" in BLOCKED_EXECUTABLES
+    assert "wt.exe" in BLOCKED_EXECUTABLES
+    assert "cmd.exe" not in ALLOWED_EXECUTABLE_NAMES
+    assert "powershell.exe" not in ALLOWED_EXECUTABLE_NAMES
+    assert "python.exe" not in ALLOWED_EXECUTABLE_NAMES
+
+    # 2. Direct attempts to launch interpreters, shells, script hosts, and terminal are denied.
+    for blocked in (
+        "terminal",
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+        "pwsh.exe",
+        "wt.exe",
+        "bash.exe",
+        "wsl.exe",
+        "python",
+        "python.exe",
+        "py.exe",
+        "node.exe",
+        "wscript.exe",
+        "cscript.exe",
+        "mshta.exe",
+        "rundll32.exe",
+        "regsvr32.exe",
+        "certutil.exe",
+        r"C:\Windows\System32\cmd.exe",
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+    ):
+        with pytest.raises(ApplicationValidationError):
+            apps.launch_application(blocked)
+
+    # 3. Even if injected via custom registry, blocked interpreters, .cmd shims, and untrusted paths fail!
+    fake_notepad = tmp_path / "notepad.exe"
+    fake_notepad.write_bytes(b"MZ")
+    fake_cmd = tmp_path / "code.cmd"
+    fake_cmd.write_text("@echo off\r\ncalc.exe\r\n", encoding="utf-8")
+    evil_apps = ApplicationManager(
+        registry={
+            "sneaky_cmd": ("cmd.exe",),
+            "sneaky_ps": ("powershell.exe",),
+            "sneaky_py": ("python.exe",),
+            "sneaky_shim": (str(fake_cmd),),
+            "spoofed_notepad": (str(fake_notepad),),
+        },
+        backend=backend,
+    )
+    for alias in ("sneaky_cmd", "sneaky_ps", "sneaky_py", "sneaky_shim", "spoofed_notepad"):
+        with pytest.raises(ApplicationValidationError):
+            evil_apps.launch_application(alias)
+    installed_names = {item.name for item in evil_apps.list_installed_applications()}
+    for alias in ("sneaky_cmd", "sneaky_ps", "sneaky_py", "sneaky_shim", "spoofed_notepad"):
+        assert alias not in installed_names
+
+    # 4. Malicious arguments (flags, command chains, UNC, URIs, script/exe files, excess count, null bytes) denied.
+    project_dir = tmp_path / "proj"
+    project_dir.mkdir()
+    safe_note = project_dir / "notes.txt"
+    safe_note.write_text("hello", encoding="utf-8")
+    evil_script = project_dir / "payload.bat"
+    evil_script.write_text("echo pwned", encoding="utf-8")
+    evil_exe = project_dir / "payload.exe"
+    evil_exe.write_bytes(b"MZ")
+
+    # calc.exe accepts zero arguments.
+    with pytest.raises(ApplicationValidationError):
+        apps.launch_application("calculator", args=[str(safe_note)])
+
+    # notepad.exe rejects flags, non-text files, directories, URIs, UNC, metacharacters, and extra args.
+    for bad_args in (
+        ["/c", "whoami"],
+        ["-Command", "Get-Process"],
+        ["--inspect=9229"],
+        [str(evil_script)],
+        [str(evil_exe)],
+        [str(project_dir)],
+        [str(tmp_path / "does_not_exist.txt")],
+        [r"\\attacker\share\file.txt"],
+        ["https://example.com"],
+        ["ms-settings:privacy"],
+        [f"{safe_note} & calc.exe"],
+        [f"{safe_note}\x00.txt"],
+        [str(safe_note), str(safe_note)],
+        "not-a-sequence",
+        [123],
+    ):
+        with pytest.raises(ApplicationValidationError):
+            apps.launch_application("notepad", args=bad_args)  # type: ignore[arg-type]
+
+    # explorer.exe rejects files (to prevent executing binaries via explorer) and flags/protocols.
+    for bad_exp_args in (["/root,C:\\"], [str(evil_exe)], [str(safe_note)], ["shell:Desktop"]):
+        with pytest.raises(ApplicationValidationError):
+            apps.launch_application("explorer", args=bad_exp_args)
+
+    # 5. Legitimate launches succeed with shell=False-safe validated paths.
+    res_calc = apps.launch_application("calculator")
+    assert res_calc.verified is True
+    assert res_calc.executable.lower().endswith("calc.exe")
+
+    res_note = apps.launch_application("notepad", args=[str(safe_note)])
+    assert res_note.verified is True
+    assert backend.launched[-1][1] == (str(safe_note.resolve()),)
+
+    res_exp = apps.launch_application("explorer", args=[str(project_dir)])
+    assert res_exp.verified is True
+    assert backend.launched[-1][1] == (str(project_dir.resolve()),)
+
+    # If VS Code is installed on this host, verify Code.exe resolves cleanly and rejects dangerous flags.
+    try:
+        vscode_exe = apps.resolve_executable("vscode")
+    except ApplicationValidationError:
+        vscode_exe = None
+    if vscode_exe is not None:
+        assert vscode_exe.lower().endswith("code.exe")
+        with pytest.raises(ApplicationValidationError):
+            apps.launch_application("vscode", args=["--install-extension", "evil.vsix"])
+        with pytest.raises(ApplicationValidationError):
+            apps.launch_application("vscode", args=["--inspect=9229"])
+        with pytest.raises(ApplicationValidationError):
+            apps.launch_application("vscode", args=[str(evil_exe)])
+        res_code = apps.launch_application("vscode", args=[str(project_dir)])
+        assert res_code.verified is True
+
+    # 6. Environment sanitizer strips Electron/Node/Python hijack variables.
+    orig_electron = os.environ.get("ELECTRON_RUN_AS_NODE")
+    orig_node = os.environ.get("NODE_OPTIONS")
+    os.environ["ELECTRON_RUN_AS_NODE"] = "1"
+    os.environ["NODE_OPTIONS"] = "--require evil.js"
+    try:
+        sanitized = _safe_subprocess_env()
+        assert "ELECTRON_RUN_AS_NODE" not in sanitized
+        assert "NODE_OPTIONS" not in sanitized
+    finally:
+        if orig_electron is None:
+            os.environ.pop("ELECTRON_RUN_AS_NODE", None)
+        else:
+            os.environ["ELECTRON_RUN_AS_NODE"] = orig_electron
+        if orig_node is None:
+            os.environ.pop("NODE_OPTIONS", None)
+        else:
+            os.environ["NODE_OPTIONS"] = orig_node

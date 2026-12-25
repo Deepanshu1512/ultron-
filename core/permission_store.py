@@ -12,6 +12,7 @@ from typing import Any, Dict, Iterator, List, Optional, Union
 
 from config.settings import Settings
 from core.logger import logger
+from core.redaction import redact_text
 
 
 class PermissionStoreError(RuntimeError):
@@ -21,12 +22,14 @@ class PermissionStoreError(RuntimeError):
 _SCHEMA_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS permissions (
-        action TEXT PRIMARY KEY,
+        action TEXT NOT NULL,
+        target_key TEXT NOT NULL DEFAULT '',
         tier TEXT NOT NULL,
         grant_type TEXT NOT NULL,
         granted_at TEXT NOT NULL,
         expires_at TEXT,
-        target TEXT
+        target TEXT,
+        PRIMARY KEY (action, target_key)
     )
     """,
     """
@@ -88,6 +91,9 @@ class PermissionStore:
                     check_same_thread=False,
                 )
                 conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout = 5000")
+                if self._db_path != ":memory:" and not self._db_path.startswith("file:"):
+                    conn.execute("PRAGMA journal_mode = WAL")
                 self._conn = conn
             except sqlite3.Error as exc:
                 logger.error("Permission SQLite connection error: {}", exc)
@@ -119,10 +125,50 @@ class PermissionStore:
                 raise
 
     def initialize(self) -> None:
-        """Create permission and audit tables if absent."""
+        """Create permission and audit tables, migrating legacy single-PK schema safely."""
         with self._transaction() as conn:
             for stmt in _SCHEMA_STATEMENTS:
                 conn.execute(stmt)
+            self._migrate_legacy_permissions_table(conn)
+
+    @staticmethod
+    def _migrate_legacy_permissions_table(conn: sqlite3.Connection) -> None:
+        """Upgrade legacy ``permissions(action PRIMARY KEY)`` table to composite ``(action, target_key)``."""
+        columns = [row["name"] for row in conn.execute("PRAGMA table_info(permissions)").fetchall()]
+        if "target_key" in columns:
+            return
+        conn.execute(
+            """
+            CREATE TABLE permissions_v2 (
+                action TEXT NOT NULL,
+                target_key TEXT NOT NULL DEFAULT '',
+                tier TEXT NOT NULL,
+                grant_type TEXT NOT NULL,
+                granted_at TEXT NOT NULL,
+                expires_at TEXT,
+                target TEXT,
+                PRIMARY KEY (action, target_key)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO permissions_v2 (
+                action, target_key, tier, grant_type, granted_at, expires_at, target
+            )
+            SELECT
+                action,
+                COALESCE(target, ''),
+                tier,
+                grant_type,
+                granted_at,
+                expires_at,
+                target
+            FROM permissions
+            """
+        )
+        conn.execute("DROP TABLE permissions")
+        conn.execute("ALTER TABLE permissions_v2 RENAME TO permissions")
 
     def save_permanent_grant(
         self,
@@ -133,26 +179,35 @@ class PermissionStore:
         granted_at: str,
         target: Optional[str] = None,
     ) -> None:
-        """Persist a confirmed permanent permission grant."""
+        """Persist a confirmed permanent permission grant scoped by ``(action, target)``."""
+        safe_target = self._sanitize_short(target, max_len=200)
+        target_key = safe_target or ""
         with self._transaction() as conn:
             conn.execute(
                 """
-                INSERT INTO permissions (action, tier, grant_type, granted_at, expires_at, target)
-                VALUES (?, ?, ?, ?, NULL, ?)
-                ON CONFLICT(action) DO UPDATE SET
+                INSERT INTO permissions (action, target_key, tier, grant_type, granted_at, expires_at, target)
+                VALUES (?, ?, ?, ?, ?, NULL, ?)
+                ON CONFLICT(action, target_key) DO UPDATE SET
                     tier = excluded.tier,
                     grant_type = excluded.grant_type,
                     granted_at = excluded.granted_at,
                     expires_at = NULL,
                     target = excluded.target
                 """,
-                (action, tier, grant_type, granted_at, self._sanitize_short(target, max_len=200)),
+                (action, target_key, tier, grant_type, granted_at, safe_target),
             )
 
-    def delete_grant(self, action: str) -> int:
-        """Delete a persisted permission grant by action name."""
+    def delete_grant(self, action: str, *, target: Optional[str] = None) -> int:
+        """Delete persisted permission grant(s) for *action* (optionally scoped to *target*)."""
         with self._transaction() as conn:
-            cursor = conn.execute("DELETE FROM permissions WHERE action = ?", (action,))
+            if target is None:
+                cursor = conn.execute("DELETE FROM permissions WHERE action = ?", (action,))
+            else:
+                safe_target = self._sanitize_short(target, max_len=200) or ""
+                cursor = conn.execute(
+                    "DELETE FROM permissions WHERE action = ? AND target_key = ?",
+                    (action, safe_target),
+                )
             return int(cursor.rowcount)
 
     def clear_all_grants(self) -> int:
@@ -267,7 +322,7 @@ class PermissionStore:
     def _sanitize_short(value: Optional[str], *, max_len: int) -> Optional[str]:
         if value is None:
             return None
-        cleaned = " ".join(str(value).split())
+        cleaned = " ".join(redact_text(str(value)).split())
         return cleaned[:max_len]
 
     def close(self) -> None:

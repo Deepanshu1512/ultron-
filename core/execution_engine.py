@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import concurrent.futures
+import math
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional
 
+from core.events import EventKind, RuntimeEventBus, RuntimePhase
 from core.logger import logger
 from core.permissions import Action, PermissionEngine
+from core.redaction import redact_text
 
 ActionHandler = Callable[..., Any]
 
@@ -31,10 +34,19 @@ class ExecutionEngine:
         permission_engine: Optional[PermissionEngine] = None,
         *,
         default_timeout: float = 10.0,
+        event_bus: Optional[RuntimeEventBus] = None,
     ) -> None:
         self._perm = permission_engine or PermissionEngine()
         self._default_timeout = float(default_timeout)
         self._handlers: Dict[Action, ActionHandler] = {}
+        self._event_bus = event_bus
+
+    @property
+    def event_bus(self) -> Optional[RuntimeEventBus]:
+        return self._event_bus
+
+    def set_event_bus(self, event_bus: Optional[RuntimeEventBus]) -> None:
+        self._event_bus = event_bus
 
     @property
     def permission_engine(self) -> PermissionEngine:
@@ -67,6 +79,7 @@ class ExecutionEngine:
         request_id: Optional[str] = None,
         confirmed: bool = False,
         timeout: Optional[float] = None,
+        handler_override: Optional[ActionHandler] = None,
         **params: Any,
     ) -> Dict[str, Any]:
         """Execute *action* if authorized and return a structured result payload."""
@@ -101,37 +114,38 @@ class ExecutionEngine:
                 "verified": False,
             }
 
-        handler = self._handlers.get(action)
+        handler = handler_override if handler_override is not None else self._handlers.get(action)
         if handler is None:
+            reason = f"No execution handler registered for {action.name}."
             self._perm.record_execution_outcome(
                 action,
                 target=target,
                 grant_type=grant_type,
-                outcome="success",
-                reason="Simulated execution succeeded.",
+                outcome="not_implemented",
+                reason=reason,
             )
+            self._emit_tool_event(action, target=target, status="not_implemented", action_id=action_id)
             return {
                 "action_id": action_id,
                 "action": action.name,
                 "action_name": action.name,
                 "target": target,
-                "status": "success",
+                "status": "not_implemented",
                 "grant_type": grant_type.value if grant_type is not None else None,
                 "timestamp": timestamp,
-                "output": "simulated",
-                "result": {"output": "simulated"},
-                "error": None,
-                "verified": True,
+                "result": None,
+                "error": reason,
+                "verified": False,
             }
 
         effective_timeout = self._default_timeout if timeout is None else float(timeout)
-        if effective_timeout <= 0:
+        if not math.isfinite(effective_timeout) or effective_timeout <= 0:
             self._perm.record_execution_outcome(
                 action,
                 target=target,
                 grant_type=grant_type,
                 outcome="failed",
-                reason="Timeout must be positive.",
+                reason="Timeout must be a positive finite number.",
             )
             return {
                 "action_id": action_id,
@@ -142,12 +156,13 @@ class ExecutionEngine:
                 "grant_type": grant_type.value if grant_type is not None else None,
                 "timestamp": timestamp,
                 "result": None,
-                "error": "Timeout must be positive.",
+                "error": "Timeout must be a positive finite number.",
                 "verified": False,
             }
 
         # Only pass confirmed=True downstream AFTER PermissionEngine verified & consumed the bound token.
         handler_confirmed = self._perm.requires_confirmation(action)
+        self._emit_phase(RuntimePhase.TOOL_RUNNING, detail=action.name)
         try:
             outcome = self._invoke_with_timeout(
                 handler,
@@ -164,6 +179,8 @@ class ExecutionEngine:
                 outcome="timeout",
                 reason=f"Timed out after {effective_timeout:.1f}s.",
             )
+            self._emit_tool_event(action, target=target, status="timeout", action_id=action_id)
+            self._emit_phase(RuntimePhase.ERROR, detail=f"{action.name} timed out")
             return {
                 "action_id": action_id,
                 "action": action.name,
@@ -178,7 +195,7 @@ class ExecutionEngine:
             }
         except Exception as exc:
             logger.error("Action {} failed: {}", action.name, type(exc).__name__)
-            error_msg = str(exc) or f"Action {action.name} failed."
+            error_msg = redact_text(str(exc)) if str(exc) else f"Action {action.name} failed."
             self._perm.record_execution_outcome(
                 action,
                 target=target,
@@ -186,6 +203,8 @@ class ExecutionEngine:
                 outcome="failed",
                 reason=type(exc).__name__,
             )
+            self._emit_tool_event(action, target=target, status="failed", action_id=action_id)
+            self._emit_phase(RuntimePhase.ERROR, detail=f"{action.name} failed")
             return {
                 "action_id": action_id,
                 "action": action.name,
@@ -211,6 +230,8 @@ class ExecutionEngine:
             outcome=final_status,
             reason="Completed." if verified else "Post-action verification failed.",
         )
+        self._emit_tool_event(action, target=target, status=final_status, action_id=action_id)
+        self._emit_phase(RuntimePhase.IDLE)
         return {
             "action_id": action_id,
             "action": action.name,
@@ -223,6 +244,30 @@ class ExecutionEngine:
             "error": None if verified else "Post-action verification failed.",
             "verified": verified,
         }
+
+    def _emit_tool_event(
+        self,
+        action: Action,
+        *,
+        target: Optional[str],
+        status: str,
+        action_id: str,
+    ) -> None:
+        if self._event_bus is None:
+            return
+        self._event_bus.emit(
+            EventKind.TOOL_EVENT,
+            source="execution_engine",
+            action_id=action_id,
+            action=action.name,
+            target=target,
+            status=status,
+        )
+
+    def _emit_phase(self, phase: RuntimePhase, *, detail: str = "") -> None:
+        if self._event_bus is None:
+            return
+        self._event_bus.set_phase(phase, source="execution_engine", detail=detail)
 
     @staticmethod
     def _invoke_with_timeout(handler: ActionHandler, timeout_seconds: float, **kwargs: Any) -> Any:

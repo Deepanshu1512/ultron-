@@ -5,13 +5,16 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 from urllib.parse import urlsplit, urlunsplit
 
 from brain.llm_manager import LLMError
+from brain.providers.base import RoutingPolicy
 from config.settings import Settings
+from core.events import RuntimeEventBus
 from core.orchestrator import Orchestrator
 from core.permissions import Action
+from interface.desktop_ui.theme import get_theme_label
 from voice.conversation import VoiceConversationManager
 
 
@@ -112,6 +115,10 @@ class DesktopBackendService:
     @property
     def voice_manager(self) -> Optional[VoiceConversationManager]:
         return self._voice_manager
+
+    @property
+    def event_bus(self) -> Optional[RuntimeEventBus]:
+        return getattr(self._orchestrator, "event_bus", None)
 
     # ------------------------------------------------------------------
     # LLM & Home Command Center
@@ -251,6 +258,178 @@ class DesktopBackendService:
         with self._op_lock:
             return self._orchestrator.process_input(user_input)
 
+    def stream_chat_message(
+        self,
+        user_input: str,
+        *,
+        is_cancelled: Optional[Callable[[], bool]] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        """Stream one user turn through Orchestrator.process_input_stream() safely."""
+        with self._op_lock:
+            stream_fn = getattr(self._orchestrator, "process_input_stream", None)
+            if not callable(stream_fn):
+                outcome = self._orchestrator.process_input(user_input)
+                if "error" in outcome:
+                    yield {"type": "error", **outcome}
+                else:
+                    text = outcome.get("result", {}).get("response", "")
+                    if text:
+                        yield {"type": "chunk", "delta": text, "provider": "local", "model": ""}
+                    yield {"type": "done", **outcome}
+                return
+            for item in stream_fn(user_input):
+                if is_cancelled is not None and is_cancelled():
+                    return
+                yield item
+
+    def get_provider_telemetry(self) -> Dict[str, Any]:
+        """Return sanitized provider routing policy, health snapshot, and session telemetry."""
+        router = getattr(self._orchestrator, "provider_router", None)
+        if router is None:
+            return {
+                "policy": "local_only",
+                "providers": [],
+                "total_calls": 0,
+                "local_calls": 0,
+                "cloud_calls": 0,
+                "fallback_count": 0,
+                "redacted_calls": 0,
+                "estimated_cloud_cost_usd": 0.0,
+                "last_provider": "ollama",
+                "last_model": self._orchestrator.llm_manager.config.model,
+                "last_ttft_ms": None,
+                "last_latency_ms": None,
+            }
+        tel = router.get_telemetry_snapshot()
+        health = [
+            {
+                "provider": h.provider,
+                "healthy": h.healthy,
+                "is_local": h.is_local,
+                "model": h.model,
+                "circuit_state": h.circuit_state,
+                "latency_ms": h.latency_ms,
+                "error": h.error,
+            }
+            for h in router.get_health_snapshot()
+        ]
+        return {
+            "policy": router.policy.value,
+            "providers": health,
+            "total_calls": tel.total_calls,
+            "local_calls": tel.local_calls,
+            "cloud_calls": tel.cloud_calls,
+            "fallback_count": tel.fallback_count,
+            "redacted_calls": tel.redacted_calls,
+            "estimated_cloud_cost_usd": tel.estimated_cloud_cost_usd,
+            "last_provider": tel.last_provider,
+            "last_model": tel.last_model,
+            "last_ttft_ms": tel.last_ttft_ms,
+            "last_latency_ms": tel.last_latency_ms,
+        }
+
+    def set_routing_policy(self, policy_name: str) -> Dict[str, Any]:
+        """Update active ProviderRouter routing policy safely at runtime."""
+        router = getattr(self._orchestrator, "provider_router", None)
+        if router is None:
+            return {"status": "unavailable", "error": "ProviderRouter is not attached."}
+        try:
+            policy = RoutingPolicy(policy_name)
+        except ValueError:
+            return {"status": "invalid", "error": f"Unknown routing policy: {policy_name}"}
+        with self._op_lock:
+            router.set_policy(policy)
+        return {"status": "ok", "policy": policy.value}
+
+    def add_memory_explicit(self, content: str, *, category: str = "general") -> Dict[str, Any]:
+        """Explicitly save a user-initiated memory record (WRITE_MEMORY gated)."""
+        with self._op_lock:
+            perms = self._orchestrator.execution_engine.permission_engine
+            if not perms.is_allowed(Action.WRITE_MEMORY):
+                return {"status": "denied", "error": "Memory write access is not permitted."}
+            rec = self._orchestrator.memory_manager.add_memory(content, category=category, source="user")
+            return {"status": "ok", "memory_id": rec.id, "content": rec.content}
+
+    def update_memory_explicit(self, memory_id: str, *, content: str) -> Dict[str, Any]:
+        """Edit an existing saved memory record (WRITE_MEMORY gated)."""
+        with self._op_lock:
+            perms = self._orchestrator.execution_engine.permission_engine
+            if not perms.is_allowed(Action.WRITE_MEMORY):
+                return {"status": "denied", "error": "Memory write access is not permitted."}
+            rec = self._orchestrator.memory_manager.update_memory(memory_id, content=content)
+            return {"status": "ok", "memory_id": rec.id, "content": rec.content}
+
+    def delete_memory_explicit(self, memory_id: str) -> Dict[str, Any]:
+        """Delete a single saved memory record (WRITE_MEMORY gated)."""
+        with self._op_lock:
+            perms = self._orchestrator.execution_engine.permission_engine
+            if not perms.is_allowed(Action.WRITE_MEMORY):
+                return {"status": "denied", "error": "Memory write access is not permitted."}
+            deleted = self._orchestrator.memory_manager.delete_memory(memory_id)
+            return {"status": "ok" if deleted else "not_found"}
+
+    # ------------------------------------------------------------------
+    # Mission Control / Task Planning (Phase 4)
+    # ------------------------------------------------------------------
+    def create_plan(self, goal: str, *, use_llm: bool = True) -> Dict[str, Any]:
+        """Draft and persist a bounded execution plan (never auto-executes)."""
+        with self._op_lock:
+            plan = self._orchestrator.planner.create_plan(goal, use_llm=use_llm)
+            self._orchestrator.plan_executor.register_plan(plan)
+            return plan.to_public_dict()
+
+    def list_plans(self, *, limit: int = 30) -> List[Dict[str, Any]]:
+        with self._op_lock:
+            return [p.to_public_dict() for p in self._orchestrator.plan_executor.list_plans(limit=limit)]
+
+    def get_plan(self, plan_id: str) -> Optional[Dict[str, Any]]:
+        with self._op_lock:
+            plan = self._orchestrator.plan_executor.get_plan(plan_id)
+            return plan.to_public_dict() if plan is not None else None
+
+    def execute_plan(
+        self,
+        plan_id: str,
+        *,
+        approved: bool = True,
+        confirmation_tokens: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Execute an approved plan strictly through ExecutionEngine/PermissionEngine."""
+        plan = self._orchestrator.plan_executor.execute_plan(
+            plan_id,
+            approved=approved,
+            confirmation_tokens=confirmation_tokens,
+        )
+        return plan.to_public_dict()
+
+    def reject_plan(self, plan_id: str) -> Dict[str, Any]:
+        with self._op_lock:
+            return self._orchestrator.plan_executor.reject_plan(plan_id).to_public_dict()
+
+    def pause_plan(self, plan_id: str) -> Dict[str, Any]:
+        with self._op_lock:
+            return self._orchestrator.plan_executor.pause_plan(plan_id).to_public_dict()
+
+    def cancel_plan(self, plan_id: str) -> Dict[str, Any]:
+        with self._op_lock:
+            return self._orchestrator.plan_executor.cancel_plan(plan_id).to_public_dict()
+
+    def issue_step_confirmation(self, plan_id: str, step_id: str) -> Optional[str]:
+        """Mint a single-use bound confirmation token after explicit user UI approval."""
+        with self._op_lock:
+            plan = self._orchestrator.plan_executor.get_plan(plan_id)
+            if plan is None:
+                return None
+            step = plan.get_step(step_id)
+            if step is None:
+                return None
+            perms = self._orchestrator.execution_engine.permission_engine
+            return perms.create_confirmation(
+                step.action,
+                target=step.target,
+                request_id=f"{plan.plan_id}:{step.step_id}:{step.attempts + 1}",
+            )
+
     def reset_conversation_context(self) -> None:
         """Reset transient working context without clearing persistent memories."""
         with self._op_lock:
@@ -319,6 +498,61 @@ class DesktopBackendService:
                 db_path=self._settings.db_path,
             )
 
+    def get_pending_memory_proposals(self) -> List[Dict[str, Any]]:
+        """Return transient memory proposals awaiting explicit user approval."""
+        with self._op_lock:
+            approval_mgr = getattr(self._orchestrator.memory_manager, "approval_manager", None)
+            if approval_mgr is None:
+                return []
+            return [prop.to_public_dict() for prop in approval_mgr.list_pending()]
+
+    def approve_memory_proposal(self, proposal_id: str, *, edited_content: Optional[str] = None) -> Dict[str, Any]:
+        """Approve a pending memory proposal and persist it to SQLite."""
+        with self._op_lock:
+            perms = self._orchestrator.execution_engine.permission_engine
+            if not perms.is_allowed(Action.WRITE_MEMORY):
+                return {"status": "denied", "error": "Memory write access is not permitted."}
+            approval_mgr = getattr(self._orchestrator.memory_manager, "approval_manager", None)
+            if approval_mgr is None:
+                return {"status": "failed", "error": "Memory approval manager unavailable."}
+            record = approval_mgr.approve(proposal_id, edited_content=edited_content)
+            return {"status": "ok", "memory_id": record.id, "content": record.content}
+
+    def deny_memory_proposal(self, proposal_id: str) -> Dict[str, Any]:
+        """Deny and discard a pending memory proposal permanently (hash-only)."""
+        with self._op_lock:
+            approval_mgr = getattr(self._orchestrator.memory_manager, "approval_manager", None)
+            if approval_mgr is None:
+                return {"status": "failed", "error": "Memory approval manager unavailable."}
+            denied = approval_mgr.deny(proposal_id)
+            return {"status": "ok" if denied else "not_found"}
+
+    def get_memory_audit_log(self, *, limit: int = 50) -> List[Dict[str, Any]]:
+        """Return recent redacted memory audit events."""
+        with self._op_lock:
+            getter = getattr(self._orchestrator.memory_manager, "get_audit_log", None)
+            return getter(limit=limit) if callable(getter) else []
+
+    def search_memories(self, query: str, *, limit: int = 20) -> List[Dict[str, Any]]:
+        """Search approved memories using FTS5 hybrid retrieval."""
+        with self._op_lock:
+            perms = self._orchestrator.execution_engine.permission_engine
+            if not perms.is_allowed(Action.READ_MEMORY):
+                return []
+            records = self._orchestrator.memory_manager.search_memories(query, limit=limit)
+            return [
+                {
+                    "id": rec.id,
+                    "category": rec.category,
+                    "layer": getattr(rec, "layer", "long_term"),
+                    "content": rec.content,
+                    "importance": rec.importance,
+                    "updated_at": rec.updated_at,
+                    "source": rec.source,
+                }
+                for rec in records
+            ]
+
     def get_permissions_snapshot(self, *, audit_limit: int = 25) -> PermissionsSnapshot:
         """Read current PermissionEngine grants and SQLite audit history."""
         with self._op_lock:
@@ -377,8 +611,19 @@ class DesktopBackendService:
                 "speaking": False,
                 "muted": False,
                 "language": "auto",
+                "mode": "off",
+                "wake_word_enabled": False,
+                "wake_word_state": "disabled",
+                "continuous_enabled": False,
+                "voice_id_enabled": False,
+                "voice_id_enrolled": False,
+                "barge_in_enabled": True,
+                "stt_provider": self._settings.stt_provider,
+                "tts_provider": self._settings.tts_provider,
+                "last_tts_used": None,
+                "last_tts_fallback_from": None,
                 "last_error": None,
-                "note": "Microphone is OFF. Voice interaction is user-initiated only (UI controls in Phase 3).",
+                "note": "Microphone is OFF. Explicit user opt-in is required before any recording.",
             }
         st = self._voice_manager.status()
         return {
@@ -388,14 +633,396 @@ class DesktopBackendService:
             "speaking": st.speaking,
             "muted": st.muted,
             "language": st.language or "auto",
+            "mode": st.mode,
+            "wake_word_enabled": st.wake_word_enabled,
+            "wake_word_state": st.wake_word_state,
+            "continuous_enabled": st.continuous_enabled,
+            "voice_id_enabled": st.voice_id_enabled,
+            "voice_id_enrolled": st.voice_id_enrolled,
+            "barge_in_enabled": st.barge_in_enabled,
+            "stt_provider": st.stt_provider,
+            "tts_provider": st.tts_provider,
+            "last_tts_used": st.last_tts_used,
+            "last_tts_fallback_from": st.last_tts_fallback_from,
             "last_error": st.last_error,
-            "note": "Explicit voice session attached.",
+            "note": "Microphone is OFF until you click Start or Push-to-Talk." if not st.active else f"Voice mode: {st.mode}",
         }
+
+    def get_voice_health(self) -> Dict[str, Any]:
+        if self._voice_manager is None:
+            return {"stt": {"provider": self._settings.stt_provider, "available": False}, "tts": [], "input_devices": [], "output_devices": []}
+        return self._voice_manager.get_provider_health()
+
+    def voice_start(self) -> Dict[str, Any]:
+        if self._voice_manager is None:
+            return {"status": "unavailable"}
+        self._voice_manager.start_listening()
+        return {"status": "ok", **self.get_voice_overview()}
+
+    def voice_stop(self) -> Dict[str, Any]:
+        if self._voice_manager is None:
+            return {"status": "unavailable"}
+        self._voice_manager.stop_listening()
+        return {"status": "ok", **self.get_voice_overview()}
+
+    def voice_mute(self) -> Dict[str, Any]:
+        if self._voice_manager is None:
+            return {"status": "unavailable"}
+        self._voice_manager.mute()
+        return {"status": "ok", **self.get_voice_overview()}
+
+    def voice_unmute(self) -> Dict[str, Any]:
+        if self._voice_manager is None:
+            return {"status": "unavailable"}
+        self._voice_manager.unmute()
+        return {"status": "ok", **self.get_voice_overview()}
+
+    def voice_interrupt(self) -> Dict[str, Any]:
+        if self._voice_manager is None:
+            return {"status": "unavailable"}
+        self._voice_manager.interrupt()
+        return {"status": "ok", **self.get_voice_overview()}
+
+    def voice_push_to_talk(self) -> Dict[str, Any]:
+        if self._voice_manager is None:
+            return {"status": "unavailable", "error": "Voice manager unavailable."}
+        res = self._voice_manager.process_voice_turn()
+        return {
+            "status": res.status,
+            "transcript": res.transcript,
+            "response": res.response,
+            "error": res.error,
+            "tts_error": res.tts_error,
+        }
+
+    def voice_enable_wake_word(self, *, opt_in: bool = False) -> Dict[str, Any]:
+        if self._voice_manager is None:
+            return {"status": "unavailable"}
+        self._voice_manager.enable_wake_word(opt_in=opt_in)
+        return {"status": "ok", **self.get_voice_overview()}
+
+    def voice_pause_wake_word(self) -> Dict[str, Any]:
+        if self._voice_manager is None:
+            return {"status": "unavailable"}
+        self._voice_manager.pause_wake_word()
+        return {"status": "ok", **self.get_voice_overview()}
+
+    def voice_disable_wake_word(self) -> Dict[str, Any]:
+        if self._voice_manager is None:
+            return {"status": "unavailable"}
+        self._voice_manager.disable_wake_word()
+        return {"status": "ok", **self.get_voice_overview()}
+
+    def voice_enable_continuous(self, *, opt_in: bool = False) -> Dict[str, Any]:
+        if self._voice_manager is None:
+            return {"status": "unavailable"}
+        self._voice_manager.enable_continuous_mode(opt_in=opt_in)
+        return {"status": "ok", **self.get_voice_overview()}
+
+    def voice_disable_continuous(self) -> Dict[str, Any]:
+        if self._voice_manager is None:
+            return {"status": "unavailable"}
+        self._voice_manager.disable_continuous_mode()
+        return {"status": "ok", **self.get_voice_overview()}
+
+    def voice_set_tts_prefs(
+        self,
+        *,
+        provider: Optional[str] = None,
+        voice: Optional[str] = None,
+        speed: Optional[float] = None,
+        volume: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        if self._voice_manager is None:
+            return {"status": "unavailable"}
+        self._voice_manager.set_tts_preferences(provider=provider, voice=voice, speed=speed, volume=volume)
+        return {"status": "ok", **self.get_voice_overview()}
+
+    def voice_test_speaker(self) -> Dict[str, Any]:
+        if self._voice_manager is None:
+            return {"status": "unavailable"}
+        err = self._voice_manager.test_speaker()
+        return {"status": "ok" if err is None else "error", "error": err}
+
+    def voice_test_mic(self) -> Dict[str, Any]:
+        if self._voice_manager is None:
+            return {"status": "unavailable"}
+        return self._voice_manager.test_microphone(duration_seconds=0.5)
+
+    def voice_delete_id(self) -> Dict[str, Any]:
+        if self._voice_manager is None:
+            return {"status": "unavailable"}
+        deleted = self._voice_manager.speaker_verifier.delete_profile()
+        return {"status": "ok", "deleted": deleted}
+
+    # ------------------------------------------------------------------
+    # Vision & Environmental Awareness (Phase 6)
+    # ------------------------------------------------------------------
+    def get_vision_overview(self) -> Dict[str, Any]:
+        cam = getattr(self._orchestrator, "camera_controller", None)
+        analyzer = getattr(self._orchestrator, "vision_analyzer", None)
+        perms = self._orchestrator.execution_engine.permission_engine
+        cam_permitted = bool(perms.is_allowed(Action.CAPTURE_CAMERA))
+        devices = [
+            {"index": d.index, "name": d.name}
+            for d in (cam.list_devices() if cam is not None else [])
+        ]
+        providers = analyzer.list_provider_health() if analyzer is not None else []
+        return {
+            "camera_state": cam.state.value if cam is not None else "disabled",
+            "camera_available": bool(cam.is_available) if cam is not None else False,
+            "camera_permitted": cam_permitted,
+            "camera_device_index": cam.device_index if cam is not None else None,
+            "devices": devices,
+            "providers": providers,
+        }
+
+    def camera_start(self, device_index: int = 0) -> Dict[str, Any]:
+        cam = getattr(self._orchestrator, "camera_controller", None)
+        if cam is None:
+            return {"status": "unavailable", "error": "Camera controller unavailable."}
+        state = cam.start(device_index)
+        return {"status": "ok", "camera_state": state.value}
+
+    def camera_pause(self) -> Dict[str, Any]:
+        cam = getattr(self._orchestrator, "camera_controller", None)
+        if cam is None:
+            return {"status": "unavailable"}
+        return {"status": "ok", "camera_state": cam.pause().value}
+
+    def camera_resume(self) -> Dict[str, Any]:
+        cam = getattr(self._orchestrator, "camera_controller", None)
+        if cam is None:
+            return {"status": "unavailable"}
+        return {"status": "ok", "camera_state": cam.resume().value}
+
+    def camera_stop(self) -> Dict[str, Any]:
+        cam = getattr(self._orchestrator, "camera_controller", None)
+        if cam is None:
+            return {"status": "unavailable"}
+        return {"status": "ok", "camera_state": cam.stop().value}
+
+    def camera_disable(self) -> Dict[str, Any]:
+        cam = getattr(self._orchestrator, "camera_controller", None)
+        if cam is None:
+            return {"status": "unavailable"}
+        return {"status": "ok", "camera_state": cam.disable().value}
+
+    def vision_capture_frame(self) -> Dict[str, Any]:
+        cam = getattr(self._orchestrator, "camera_controller", None)
+        if cam is None:
+            return {"status": "unavailable", "error": "Camera controller unavailable."}
+        frame = cam.capture_frame()
+        return {
+            "status": "ok",
+            "width": frame.width,
+            "height": frame.height,
+            "byte_length": len(frame.image_bytes),
+            "captured_at": frame.captured_at,
+            "image_bytes": frame.image_bytes,
+            "source": "camera",
+        }
+
+    def vision_capture_screen(self, *, scope: str = "primary_display") -> Dict[str, Any]:
+        screen = getattr(self._orchestrator, "screen_perception", None)
+        if screen is None:
+            return {"status": "unavailable", "error": "Screen perception unavailable."}
+        with self._op_lock:
+            res = screen.capture(scope=scope)
+        if res.get("status") != "success":
+            return {"status": res.get("status", "failed"), "error": res.get("error")}
+        snap = res["snapshot"]
+        return {
+            "status": "ok",
+            "artifact_id": snap.artifact_id,
+            "width": snap.width,
+            "height": snap.height,
+            "byte_length": snap.byte_length,
+            "captured_at": snap.captured_at,
+            "image_bytes": screen.get_image_bytes(snap.artifact_id),
+            "source": f"screen ({snap.scope})",
+        }
+
+    def vision_analyze_image(
+        self,
+        image_bytes: bytes,
+        question: str,
+        *,
+        use_cloud: bool = False,
+        cloud_consent: bool = False,
+        confirmation_token: Optional[str] = None,
+        request_id: Optional[str] = None,
+        include_ocr: bool = False,
+    ) -> Dict[str, Any]:
+        analyzer = getattr(self._orchestrator, "vision_analyzer", None)
+        if analyzer is None:
+            return {"status": "unavailable", "error": "Vision analyzer unavailable."}
+        res = analyzer.analyze_image(
+            image_bytes,
+            question,
+            use_cloud=use_cloud,
+            cloud_consent=cloud_consent,
+            confirmation_token=confirmation_token,
+            request_id=request_id,
+            include_ocr=include_ocr,
+        )
+        return {
+            "status": res.status,
+            "provider": res.provider,
+            "model": res.model,
+            "is_local": res.is_local,
+            "description": res.description,
+            "ocr_text": res.ocr_text,
+            "redacted": res.redacted,
+            "untrusted_data_notice": res.untrusted_data_notice,
+            "error": res.error,
+        }
+
+    def vision_run_ocr(self, image_bytes: bytes) -> Dict[str, Any]:
+        analyzer = getattr(self._orchestrator, "vision_analyzer", None)
+        if analyzer is None:
+            return {"status": "unavailable", "error": "OCR service unavailable."}
+        res = analyzer.run_ocr(image_bytes)
+        return {
+            "status": "ok" if (res.available and not res.error) else "unavailable",
+            "available": res.available,
+            "engine": res.engine,
+            "text": res.text,
+            "error": res.error,
+            "untrusted_data": res.untrusted_data,
+        }
+
+    def vision_dispose_frame(self, artifact_id: Optional[str] = None) -> Dict[str, Any]:
+        analyzer = getattr(self._orchestrator, "vision_analyzer", None)
+        if analyzer is not None and artifact_id:
+            analyzer.dispose_frame(artifact_id)
+        return {"status": "ok"}
+
+    def vision_clear_frames(self) -> Dict[str, Any]:
+        analyzer = getattr(self._orchestrator, "vision_analyzer", None)
+        if analyzer is not None:
+            analyzer.clear_frames()
+        return {"status": "ok"}
+
+    def issue_cloud_vision_confirmation(self, *, request_id: str) -> str:
+        with self._op_lock:
+            perms = self._orchestrator.execution_engine.permission_engine
+            return perms.create_confirmation(
+                Action.ANALYZE_IMAGE_CLOUD,
+                target="image_upload",
+                request_id=request_id,
+            )
+
+    # ------------------------------------------------------------------
+    # Centralized Tool Registry (Phase 7)
+    # ------------------------------------------------------------------
+    def list_registered_tools(self) -> List[Dict[str, Any]]:
+        registry = getattr(self._orchestrator, "tool_registry", None)
+        if registry is None:
+            return []
+        with self._op_lock:
+            return registry.list_tools(include_disabled=True)
+
+    def check_tools_health(self) -> Dict[str, Any]:
+        registry = getattr(self._orchestrator, "tool_registry", None)
+        if registry is None:
+            return {}
+        results = registry.check_health()
+        return {
+            tid: {
+                "available": h.available,
+                "healthy": h.healthy,
+                "reason": h.reason,
+                "checked_at": h.checked_at,
+            }
+            for tid, h in results.items()
+        }
+
+    def set_tool_enabled(self, tool_id: str, enabled: bool) -> Dict[str, Any]:
+        registry = getattr(self._orchestrator, "tool_registry", None)
+        if registry is None:
+            return {"status": "unavailable", "error": "Tool registry unavailable."}
+        with self._op_lock:
+            if enabled:
+                registry.enable_tool(tool_id, caller="desktop_ui")
+            else:
+                registry.disable_tool(tool_id, caller="desktop_ui")
+        return {"status": "ok", "tool_id": tool_id, "enabled": enabled}
+
+    def approve_plugin_tool(self, tool_id: str, *, confirmed: bool = True) -> Dict[str, Any]:
+        registry = getattr(self._orchestrator, "tool_registry", None)
+        if registry is None:
+            return {"status": "unavailable", "error": "Tool registry unavailable."}
+        with self._op_lock:
+            registry.approve_plugin(tool_id, confirmed=confirmed, caller="desktop_ui")
+        return {"status": "ok", "tool_id": tool_id, "approved": True}
+
+    def issue_tool_confirmation(
+        self,
+        tool_id: str,
+        *,
+        target: Optional[str] = None,
+        request_id: str,
+    ) -> Optional[str]:
+        registry = getattr(self._orchestrator, "tool_registry", None)
+        if registry is None:
+            return None
+        tool = registry.get(tool_id)
+        if tool is None:
+            return None
+        with self._op_lock:
+            perms = self._orchestrator.execution_engine.permission_engine
+            return perms.create_confirmation(
+                tool.action,
+                target=target if target is not None else tool.default_target,
+                request_id=request_id,
+            )
+
+    def execute_registered_tool(
+        self,
+        tool_id: str,
+        *,
+        params: Optional[Dict[str, Any]] = None,
+        target: Optional[str] = None,
+        confirmation_token: Optional[str] = None,
+        request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self._op_lock:
+            exec_fn = getattr(self._orchestrator, "execute_tool", None)
+            if callable(exec_fn):
+                return exec_fn(
+                    tool_id,
+                    params,
+                    target=target,
+                    confirmation_token=confirmation_token,
+                    request_id=request_id,
+                )
+            registry = getattr(self._orchestrator, "tool_registry", None)
+            if registry is None:
+                return {"status": "failed", "verified": False, "error": "Tool registry unavailable."}
+            return registry.execute(
+                tool_id,
+                params,
+                target=target,
+                confirmation_token=confirmation_token,
+                request_id=request_id,
+                caller="desktop_ui",
+            ).to_public_dict()
+
+    def get_tool_history(self, *, tool_id: Optional[str] = None, limit: int = 30) -> List[Dict[str, Any]]:
+        registry = getattr(self._orchestrator, "tool_registry", None)
+        if registry is None:
+            return []
+        with self._op_lock:
+            return registry.get_history(tool_id=tool_id, limit=limit)
 
     def get_settings_snapshot(self) -> Dict[str, Any]:
         """Return sanitized runtime settings and storage sizing."""
         cfg = self._orchestrator.llm_manager.config
         s = self._settings
+        router = getattr(self._orchestrator, "provider_router", None)
+        providers_summary = ", ".join(router.provider_ids) if router is not None else "ollama"
+        policy_label = router.policy.value if router is not None else "local_only"
         return {
             "app_name": s.app_name,
             "ollama_base_url": _sanitize_url(cfg.base_url),
@@ -403,11 +1030,15 @@ class DesktopBackendService:
             "ollama_timeout": f"{cfg.timeout:.1f}s",
             "ollama_temperature": str(cfg.temperature),
             "ollama_max_tokens": str(cfg.max_tokens) if cfg.max_tokens is not None else "Unbounded (model default)",
+            "routing_policy": policy_label,
+            "providers": providers_summary,
+            "stt_provider": s.stt_provider,
+            "tts_provider": s.tts_provider,
             "db_path": s.db_path,
             "db_size": _file_size_label(s.db_path),
             "log_file": s.log_file,
             "log_size": _file_size_label(s.log_file),
-            "theme": "ULTRON Dark Charcoal / Steel Cyan",
+            "theme": f"ULTRON Dark / {get_theme_label()}",
         }
 
     @staticmethod
