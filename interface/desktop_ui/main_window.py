@@ -108,12 +108,12 @@ class UltronMainWindow(QMainWindow):
         sections: Tuple[Tuple[str, str, str, BaseSectionPage], ...] = (
             ("home", "Command Center", "", self.home_page),
             ("chat", "Chat", "", self.chat_page),
-            ("voice", "Voice Center", "P5", self.voice_page),
-            ("vision", "Visual Intelligence", "P6", self.vision_page),
+            ("voice", "Voice Center", "", self.voice_page),
+            ("vision", "Visual Intelligence", "", self.vision_page),
             ("memory", "Memory Center", "", self.memory_page),
             ("computer", "Computer Control", "", self.computer_page),
             ("permissions", "Permissions", "", self.permissions_page),
-            ("mission", "Mission Control", "P4", self.mission_page),
+            ("mission", "Mission Control", "", self.mission_page),
             ("settings", "Settings", "", self.settings_page),
         )
 
@@ -132,7 +132,7 @@ class UltronMainWindow(QMainWindow):
         model_footer.setWordWrap(True)
         side_layout.addWidget(model_footer)
 
-        phase_footer = StatusBadge("Phase 3 · Desktop v2", tone="accent")
+        phase_footer = StatusBadge("Phase 7 · Tool Registry", tone="accent")
         side_layout.addWidget(phase_footer)
 
         shell_layout.addWidget(sidebar)

@@ -54,6 +54,11 @@ class DesktopSession:
         if callable(close_analyzer):
             close_analyzer()
 
+        browser = getattr(self.orchestrator, "browser", None)
+        close_browser = getattr(browser, "close", None)
+        if callable(close_browser):
+            close_browser()
+
         router = getattr(self.orchestrator, "provider_router", None)
         close_router = getattr(router, "close", None)
         if callable(close_router):

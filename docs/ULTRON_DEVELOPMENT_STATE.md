@@ -1,8 +1,8 @@
 # ULTRON Development State
 
 Last updated: 2026-12-24  
-Active Phase: **Evolution Phase 6 — Vision & Environmental Awareness (Completed)**  
-Next Phase: **Evolution Phase 7 — Advanced PC Automation v2 & Extensible Tool Registry**  
+Active Phase: **Evolution Phase 7 — Advanced PC Automation v2 & Tool Registry (Completed, Pending Approval)**
+Next Phase: **Evolution Phase 8 — Personality, Mini-HUD, Docs & Packaging**
 Primary Platform: Windows 11 · Python 3.12 · 16 GB RAM · Local Ollama (`qwen2.5-coder:3b`)
 
 ---
@@ -144,7 +144,7 @@ interface/desktop_ui/
   - `7894a08` — `feat(core): complete CLI, persistent memory, voice, automation, and permissions`
   - `f14e1b8` — `chore: configure .gitignore, untrack generated artifacts, and add .env.example`
   - `03e7883` — `Add files via upload` (preserved upstream history)
-- **Last Verified Test Results**: `189 passed, 0 failed` (`pytest -p no:cacheprovider -q --tb=short` with `QT_QPA_PLATFORM=offscreen`, 0 deprecation warnings)
+- **Last Verified Test Results**: `196 passed, 0 failed` (`pytest -p no:cacheprovider -q --tb=short` with `QT_QPA_PLATFORM=offscreen`)
 - **Implemented Milestones**:
   - Milestones 1–5: Core Orchestrator, LLM Manager (`httpx`), Interactive Terminal, Persistent SQLite Memory, Local-First Voice Intelligence
   - Milestones 6 / 6.1 / 6.2 + Hotfix: Screen/Mouse/Keyboard/App/File Automation, Natural-Language Routing, Persistent Permission Store, One-Time Target Validation & Normalization
@@ -199,13 +199,21 @@ interface/desktop_ui/
     - Added `tests/test_phase6_vision.py` (6 comprehensive tests covering camera permission denial & cleanup, Ollama VLM health/chat, cloud consent & NO silent fallback, OCR redaction & prompt-injection isolation, frame disposal, `EnvironmentObserver` permissions, and Vision Center UI + dual themes)
     - Note on optional dependencies in current `.venv`: `PIL` and `mss` are installed; `cv2` (`opencv-python`) and `pytesseract` are NOT installed (zero auto-downloads/installs performed; honestly reported as unavailable)
     - Verified CLI & Desktop smoke checks, log check (no image data/secrets), and production `ultron.db` intact
+  - **Evolution Phase 7 — Advanced PC Automation v2 & Tool Registry (Completed, 2026-12-24)**:
+    - Created `tools/registry.py` (`ToolRegistry`, `ToolDefinition`, `ToolInputSchema`, `ToolParameterSpec`, `ToolResult`, `ToolHealth`, `ToolExecutionRecord`, `ToolAuthorityError`, `ToolRegistrationError`, `ToolValidationError`): enforces unique tool IDs, typed schema validation, normalized & secret-redacted output, health checks, duplicate concurrent execution prevention (`idempotency_key`), cooperative cancellation, timeout via `ExecutionEngine`, third-party plugins disabled & unapproved by default, and strict LLM authority rejection (`caller="llm"` prohibited)
+    - Created `tools/builtin.py` (`register_builtin_tools`) & `tools/__init__.py`: registers 18 permission-controlled desktop tools (`system.status`, `app.list`, `app.launch`, `app.close`, `window.list`, `window.manage`, `keyboard.act`, `mouse.act`, `clipboard.read`, `clipboard.write`, `file.inspect`, `file.write`, `file.overwrite`, `file.transfer`, `screen.observe`, `screen.ui_elements`, `browser.open_url`, `browser.fetch_text`)
+    - Added controlled subsystems: `system/window_manager.py` (Win32 `user32` enumeration + non-critical window management), `system/clipboard.py` (Win32 `CF_UNICODETEXT` read/write with secret detection/redaction & untrusted tag), `perception/ui_inspector.py` (`EnumChildWindows` UI element extraction + optional OCR marked `untrusted_data=True`), and `automation/browser.py` (`ControlledBrowser` blocking `file://`/`javascript:`/`data:` schemes, URL credentials, loopback/private SSRF & SSRF redirects, with `<UNTRUSTED_WEB_DATA>` prompt-injection framing)
+    - Extended `core/permissions.py` with `WINDOW_CONTROL`, `CLIPBOARD_WRITE`, `BROWSER_AUTOMATION` (`CONTROLLED`) and `CLIPBOARD_READ` (`SENSITIVE`), and added `handler_override` post-authorization support in `core/execution_engine.py`
+    - Integrated `ToolRegistry` across `brain/decision_engine.py` (`recommended_tools`), `brain/planner.py` (schema + `tool_id` action validation), `core/plan_executor.py` (`tool_id` SQLite migration + routing), `core/orchestrator.py` (`execute_tool`, subsystem lifecycle), `interface/desktop_ui/backend.py`, `interface/desktop_ui/views.py` & `theme.py` (Mission Control → **Tool Registry** tab with enable/disable, plugin approval dialog, sensitive confirmation dialog, health check, and execution history supporting both **Steel Cyan** and **Crimson Core**), `interface/desktop_ui/main_window.py`, `interface/desktop.py`, and `interface/terminal.py` (`/tools list|health|enable|disable|approve|run|history`)
+    - Created developer extension guide `docs/TOOL_EXTENSION_GUIDE.md`
+    - Hardened `system/application_manager.py` (Phase 7 audit finding H4): removed `"terminal"` (`wt.exe`/`cmd.exe`) and `.cmd` shims (`code.CMD`) from `DEFAULT_APP_REGISTRY`, eliminated arbitrary `.exe`/`PATH` fallback resolution, enforced `ALLOWED_EXECUTABLE_NAMES` + `BLOCKED_EXECUTABLES` + `.exe`-only + trusted-directory checks after `resolve(strict=True)`, enforced strict per-executable argument policies (`validate_args`, rejecting flags, UNC, URIs, scripts/executables, and unapproved extensions), and stripped execution-hijack env vars (`ELECTRON_RUN_AS_NODE`, `NODE_OPTIONS`, `PYTHONSTARTUP`, `PYTHONPATH`, etc.) with `shell=False`
+    - Added `tests/test_phase7_tools.py` (7 comprehensive test functions covering registry lifecycle, duplicates, LLM isolation, disabled-by-default plugins, schema validation, permission enforcement, single-use target-bound tokens, timeout/cancellation/dedupe, SSRF/redirect/scheme browser security, prompt-injection isolation, workspace path bounds, workflows, CLI, and Mission Control UI across both themes) + audit & H4 regression tests
 - **Approved Roadmap Decisions (2026-12-21)**:
   - **AI Providers (Phase 1)**: OpenRouter (primary cloud), Gemini API (additional cloud), Ollama (local & fallback), optional OmniRoute loopback (`127.0.0.1:20128`)
   - **UI Themes & Orb (Phase 3)**: Steel Cyan (default) + Crimson Core theme toggle; native PySide6 `QPainter` animated neural orb
   - **Voice TTS (Phase 5)**: Local offline neural TTS (Kokoro or Piper), Windows SAPI5 fallback, optional Edge Neural TTS
   - **Vision (Phase 6)**: Lightweight local VLM + optional consent-gated cloud VLM fallback; camera/screen strictly permission-controlled
 - **Pending Work**:
-  - Evolution Phase 7 — Advanced PC Automation & Extensible Tool Registry
-  - Evolution Phase 8 — Personality, Mini-HUD, Docs & Packaging
+  - Evolution Phase 8 — Personality, Mini-HUD, Docs & Packaging (awaiting user approval)
 
 

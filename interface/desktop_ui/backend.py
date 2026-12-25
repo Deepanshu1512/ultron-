@@ -913,6 +913,109 @@ class DesktopBackendService:
                 request_id=request_id,
             )
 
+    # ------------------------------------------------------------------
+    # Centralized Tool Registry (Phase 7)
+    # ------------------------------------------------------------------
+    def list_registered_tools(self) -> List[Dict[str, Any]]:
+        registry = getattr(self._orchestrator, "tool_registry", None)
+        if registry is None:
+            return []
+        with self._op_lock:
+            return registry.list_tools(include_disabled=True)
+
+    def check_tools_health(self) -> Dict[str, Any]:
+        registry = getattr(self._orchestrator, "tool_registry", None)
+        if registry is None:
+            return {}
+        results = registry.check_health()
+        return {
+            tid: {
+                "available": h.available,
+                "healthy": h.healthy,
+                "reason": h.reason,
+                "checked_at": h.checked_at,
+            }
+            for tid, h in results.items()
+        }
+
+    def set_tool_enabled(self, tool_id: str, enabled: bool) -> Dict[str, Any]:
+        registry = getattr(self._orchestrator, "tool_registry", None)
+        if registry is None:
+            return {"status": "unavailable", "error": "Tool registry unavailable."}
+        with self._op_lock:
+            if enabled:
+                registry.enable_tool(tool_id, caller="desktop_ui")
+            else:
+                registry.disable_tool(tool_id, caller="desktop_ui")
+        return {"status": "ok", "tool_id": tool_id, "enabled": enabled}
+
+    def approve_plugin_tool(self, tool_id: str, *, confirmed: bool = True) -> Dict[str, Any]:
+        registry = getattr(self._orchestrator, "tool_registry", None)
+        if registry is None:
+            return {"status": "unavailable", "error": "Tool registry unavailable."}
+        with self._op_lock:
+            registry.approve_plugin(tool_id, confirmed=confirmed, caller="desktop_ui")
+        return {"status": "ok", "tool_id": tool_id, "approved": True}
+
+    def issue_tool_confirmation(
+        self,
+        tool_id: str,
+        *,
+        target: Optional[str] = None,
+        request_id: str,
+    ) -> Optional[str]:
+        registry = getattr(self._orchestrator, "tool_registry", None)
+        if registry is None:
+            return None
+        tool = registry.get(tool_id)
+        if tool is None:
+            return None
+        with self._op_lock:
+            perms = self._orchestrator.execution_engine.permission_engine
+            return perms.create_confirmation(
+                tool.action,
+                target=target if target is not None else tool.default_target,
+                request_id=request_id,
+            )
+
+    def execute_registered_tool(
+        self,
+        tool_id: str,
+        *,
+        params: Optional[Dict[str, Any]] = None,
+        target: Optional[str] = None,
+        confirmation_token: Optional[str] = None,
+        request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self._op_lock:
+            exec_fn = getattr(self._orchestrator, "execute_tool", None)
+            if callable(exec_fn):
+                return exec_fn(
+                    tool_id,
+                    params,
+                    target=target,
+                    confirmation_token=confirmation_token,
+                    request_id=request_id,
+                )
+            registry = getattr(self._orchestrator, "tool_registry", None)
+            if registry is None:
+                return {"status": "failed", "verified": False, "error": "Tool registry unavailable."}
+            return registry.execute(
+                tool_id,
+                params,
+                target=target,
+                confirmation_token=confirmation_token,
+                request_id=request_id,
+                caller="desktop_ui",
+            ).to_public_dict()
+
+    def get_tool_history(self, *, tool_id: Optional[str] = None, limit: int = 30) -> List[Dict[str, Any]]:
+        registry = getattr(self._orchestrator, "tool_registry", None)
+        if registry is None:
+            return []
+        with self._op_lock:
+            return registry.get_history(tool_id=tool_id, limit=limit)
+
     def get_settings_snapshot(self) -> Dict[str, Any]:
         """Return sanitized runtime settings and storage sizing."""
         cfg = self._orchestrator.llm_manager.config

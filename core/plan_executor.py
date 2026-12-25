@@ -16,7 +16,7 @@ import json
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from brain.planner import (
     ExecutionPlan,
@@ -31,7 +31,11 @@ from core.events import EventKind, RuntimeEventBus, RuntimePhase
 from core.execution_engine import ExecutionEngine
 from core.logger import logger
 from core.permissions import Action
+from core.redaction import redact_text
 from memory.database import MemoryDatabase
+
+if TYPE_CHECKING:
+    from tools.registry import ToolRegistry
 
 
 def _utc_now() -> str:
@@ -50,16 +54,19 @@ class PlanExecutor:
         *,
         database: Optional[MemoryDatabase] = None,
         event_bus: Optional[RuntimeEventBus] = None,
+        tool_registry: Optional[ToolRegistry] = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._exec_eng = execution_engine
         self._db = database
         self._event_bus = event_bus
+        self._tool_registry = tool_registry
         self._clock = clock
         self._lock = threading.RLock()
         self._plans: Dict[str, ExecutionPlan] = {}
         self._pause_flags: set[str] = set()
         self._cancel_flags: set[str] = set()
+        self._active_exec_ids: Dict[str, str] = {}
         if self._db is not None:
             self._init_tables()
             self._load_persisted_plans()
@@ -107,11 +114,15 @@ class PlanExecutor:
                     verified INTEGER NOT NULL DEFAULT 0,
                     started_at TEXT,
                     completed_at TEXT,
+                    tool_id TEXT,
                     PRIMARY KEY (plan_id, step_id),
                     FOREIGN KEY (plan_id) REFERENCES execution_plans(plan_id) ON DELETE CASCADE
                 )
                 """
             )
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(plan_steps)").fetchall()}
+            if "tool_id" not in cols:
+                conn.execute("ALTER TABLE plan_steps ADD COLUMN tool_id TEXT")
 
     def _persist_plan(self, plan: ExecutionPlan) -> None:
         if self._db is None:
@@ -149,9 +160,9 @@ class PlanExecutor:
                             plan_id, step_order, step_id, description, action, target,
                             params_json, depends_on_json, risk_tier, policy, max_retries,
                             timeout_seconds, status, attempts, result_summary, error,
-                            verified, started_at, completed_at
+                            verified, started_at, completed_at, tool_id
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(plan_id, step_id) DO UPDATE SET
                             policy = excluded.policy,
                             status = excluded.status,
@@ -160,7 +171,8 @@ class PlanExecutor:
                             error = excluded.error,
                             verified = excluded.verified,
                             started_at = excluded.started_at,
-                            completed_at = excluded.completed_at
+                            completed_at = excluded.completed_at,
+                            tool_id = excluded.tool_id
                         """,
                         (
                             plan.plan_id,
@@ -182,6 +194,7 @@ class PlanExecutor:
                             1 if step.verified else 0,
                             step.started_at,
                             step.completed_at,
+                            step.tool_id,
                         ),
                     )
         except Exception as exc:
@@ -215,6 +228,7 @@ class PlanExecutor:
                             target=s_row["target"],
                             params=json.loads(s_row["params_json"] or "{}"),
                             depends_on=tuple(json.loads(s_row["depends_on_json"] or "[]")),
+                            tool_id=s_row["tool_id"] if "tool_id" in s_row.keys() else None,
                             risk_tier=str(s_row["risk_tier"]),
                             policy=policy,
                             max_retries=int(s_row["max_retries"]),
@@ -290,9 +304,11 @@ class PlanExecutor:
         return plan
 
     def cancel_plan(self, plan_id: str) -> ExecutionPlan:
+        active_exec_id: Optional[str] = None
         with self._lock:
             plan = self._require_plan(plan_id)
             self._cancel_flags.add(plan.plan_id)
+            active_exec_id = self._active_exec_ids.get(plan.plan_id)
             if plan.status not in {PlanStatus.COMPLETED, PlanStatus.REJECTED}:
                 plan.status = PlanStatus.CANCELLED
                 plan.summary = "Cancelled by user."
@@ -300,6 +316,8 @@ class PlanExecutor:
                     if step.status in {StepStatus.PENDING, StepStatus.AWAITING_CONFIRMATION}:
                         step.status = StepStatus.CANCELLED
                 self._persist_plan(plan)
+        if active_exec_id is not None and self._tool_registry is not None:
+            self._tool_registry.cancel_execution(active_exec_id)
         self._emit_plan_event(plan)
         return plan
 
@@ -427,14 +445,38 @@ class PlanExecutor:
             req_id = f"{plan.plan_id}:{step.step_id}:{step.attempts}"
             self._persist_plan(plan)
 
-            outcome = self._exec_eng.execute(
-                step.action,
-                target=step.target,
-                confirmation_token=step_token if attempt_num == 1 else None,
-                request_id=req_id,
-                timeout=step.timeout_seconds,
-                **step.params,
-            )
+            if step.tool_id is not None and self._tool_registry is not None:
+                with self._lock:
+                    self._active_exec_ids[plan.plan_id] = req_id
+                try:
+                    tool_res = self._tool_registry.execute(
+                        step.tool_id,
+                        step.params,
+                        target=step.target,
+                        confirmation_token=step_token if attempt_num == 1 else None,
+                        request_id=req_id,
+                        timeout=step.timeout_seconds,
+                        caller="plan_executor",
+                    )
+                finally:
+                    with self._lock:
+                        if self._active_exec_ids.get(plan.plan_id) == req_id:
+                            self._active_exec_ids.pop(plan.plan_id, None)
+                outcome = {
+                    "status": tool_res.status,
+                    "verified": tool_res.verified,
+                    "error": tool_res.error,
+                    "result": tool_res.data,
+                }
+            else:
+                outcome = self._exec_eng.execute(
+                    step.action,
+                    target=step.target,
+                    confirmation_token=step_token if attempt_num == 1 else None,
+                    request_id=req_id,
+                    timeout=step.timeout_seconds,
+                    **step.params,
+                )
             last_status = str(outcome.get("status") or "failed")
             verified = bool(outcome.get("verified"))
 
@@ -446,7 +488,7 @@ class PlanExecutor:
                 self._persist_plan(plan)
                 return "success"
 
-            step.error = str(outcome.get("error") or f"Step ended with status '{last_status}'.")
+            step.error = redact_text(str(outcome.get("error") or f"Step ended with status '{last_status}'."))
             if last_status == "confirmation_required":
                 return "confirmation_required"
             if last_status not in _RETRYABLE_OUTCOMES:

@@ -14,6 +14,7 @@ from core.permissions import Action, PermissionEngine
 
 if TYPE_CHECKING:
     from automation.computer import ComputerAutomation
+    from tools.registry import ToolRegistry
 
 _MULTI_STEP_SPLIT_RE = re.compile(
     r"\s+(?:and\s+then|then|after\s+that|followed\s+by)\s+|\s*;\s*",
@@ -59,6 +60,7 @@ class DecisionResult:
     confidence: float = 0.7
     reasoning: str = ""
     segments: Tuple[str, ...] = field(default_factory=tuple)
+    recommended_tools: Tuple[str, ...] = ()
 
 
 class DecisionEngine:
@@ -69,9 +71,11 @@ class DecisionEngine:
         *,
         computer: Optional[ComputerAutomation] = None,
         permission_engine: Optional[PermissionEngine] = None,
+        tool_registry: Optional[ToolRegistry] = None,
     ) -> None:
         self._computer = computer
         self._perms = permission_engine
+        self._tool_registry = tool_registry
 
     def analyze(self, user_input: str) -> DecisionResult:
         if not isinstance(user_input, str) or not user_input.strip():
@@ -174,8 +178,21 @@ class DecisionEngine:
         missing: List[str] = []
         sensitive: List[str] = []
 
+        recommended_tools: List[str] = []
+        enabled_by_action: dict[Action, List[str]] = {}
+        if self._tool_registry is not None:
+            for item in self._tool_registry.list_tools(include_disabled=False):
+                try:
+                    act_enum = Action[item["action"]]
+                except KeyError:
+                    continue
+                enabled_by_action.setdefault(act_enum, []).append(item["tool_id"])
+
         for action, target in actions_with_targets:
             actions.append(action)
+            for tid in enabled_by_action.get(action, ()):
+                if tid not in recommended_tools:
+                    recommended_tools.append(tid)
             if self._perms is not None:
                 if not self._perms.is_allowed(action, target=target):
                     label = f"{action.name}({target})" if target else action.name
@@ -196,4 +213,5 @@ class DecisionEngine:
             confidence=confidence,
             reasoning=reasoning,
             segments=segments,
+            recommended_tools=tuple(recommended_tools),
         )

@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any, Dict, List, Optional
 
+from automation.browser import ControlledBrowser
 from automation.computer import ComputerAutomation
 from brain.decision_engine import DecisionEngine
 from brain.llm_manager import LLMConfig, LLMError, LLMManager
@@ -40,7 +41,12 @@ from memory.memory_manager import MemoryManager
 from perception.camera import CameraController
 from perception.environment import EnvironmentObserver
 from perception.screen import ScreenPerceptionService
+from perception.ui_inspector import UIInspector
 from perception.vision import GeminiCloudVisionProvider, OllamaVisionProvider, VisionAnalyzer
+from system.clipboard import ClipboardManager
+from system.window_manager import WindowManager
+from tools.builtin import register_builtin_tools
+from tools.registry import ToolRegistry
 
 
 _CONNECTION_ERROR = "I can't reach the language model right now. Please try again."
@@ -119,20 +125,36 @@ class Orchestrator:
         if callable(set_mem_bus):
             set_mem_bus(self._event_bus)
         self._computer = computer or ComputerAutomation(execution_engine=self._exec_eng)
+        self._window_manager = WindowManager(screen_observer=self._computer.screen_observer)
+        self._clipboard_manager = ClipboardManager()
+        self._browser = ControlledBrowser()
+        self._ui_inspector = UIInspector(screen_observer=self._computer.screen_observer)
+        self._tool_registry = ToolRegistry(self._exec_eng, event_bus=self._event_bus)
+        register_builtin_tools(
+            self._tool_registry,
+            computer=self._computer,
+            window_manager=self._window_manager,
+            clipboard_manager=self._clipboard_manager,
+            browser=self._browser,
+            ui_inspector=self._ui_inspector,
+        )
         self._decision_engine = DecisionEngine(
             computer=self._computer,
             permission_engine=self._exec_eng.permission_engine,
+            tool_registry=self._tool_registry,
         )
         self._planner = TaskPlanner(
             permission_engine=self._exec_eng.permission_engine,
             computer=self._computer,
             provider_router=self._provider_router,
+            tool_registry=self._tool_registry,
         )
         mem_db = getattr(self._memory_mgr, "database", None)
         self._plan_executor = PlanExecutor(
             self._exec_eng,
             database=mem_db,
             event_bus=self._event_bus,
+            tool_registry=self._tool_registry,
         )
         self._camera = CameraController(
             self._exec_eng.permission_engine,
@@ -430,6 +452,39 @@ class Orchestrator:
         else:
             self._task_mgr.update_status(task.id, TaskStatus.FAILED)
         return outcome
+
+    def execute_tool(
+        self,
+        tool_id: str,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        target: Optional[str] = None,
+        confirmation_token: Optional[str] = None,
+        request_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Execute a registered tool strictly through :class:`ToolRegistry` and track task status."""
+        task = self._task_mgr.create_task({"tool_id": tool_id, "target": target})
+        self._task_mgr.update_status(task.id, TaskStatus.RUNNING)
+        res = self._tool_registry.execute(
+            tool_id,
+            params,
+            target=target,
+            confirmation_token=confirmation_token,
+            request_id=request_id,
+            idempotency_key=idempotency_key,
+            timeout=timeout,
+            caller="orchestrator",
+        )
+        payload = res.to_public_dict()
+        payload["task_id"] = task.id
+        if res.status == "success" and res.verified:
+            self._store_result(task.id, payload)
+            self._task_mgr.update_status(task.id, TaskStatus.COMPLETED)
+        else:
+            self._task_mgr.update_status(task.id, TaskStatus.FAILED)
+        return payload
 
     # ------------------------------------------------------------------
     # Helpers
@@ -742,3 +797,23 @@ class Orchestrator:
     @property
     def environment_observer(self) -> EnvironmentObserver:
         return self._env_observer
+
+    @property
+    def tool_registry(self) -> ToolRegistry:
+        return self._tool_registry
+
+    @property
+    def window_manager(self) -> WindowManager:
+        return self._window_manager
+
+    @property
+    def clipboard_manager(self) -> ClipboardManager:
+        return self._clipboard_manager
+
+    @property
+    def browser(self) -> ControlledBrowser:
+        return self._browser
+
+    @property
+    def ui_inspector(self) -> UIInspector:
+        return self._ui_inspector

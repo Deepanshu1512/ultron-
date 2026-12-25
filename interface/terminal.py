@@ -6,6 +6,7 @@ permissions, and model calls stay in the orchestrator.
 
 from __future__ import annotations
 
+import json
 import uuid
 from typing import Callable, List, Optional
 
@@ -25,6 +26,7 @@ from core.permissions import (
 )
 from memory.database import MemoryStoreError, MemoryValidationError
 from memory.memory_manager import MemoryManager
+from tools.registry import ToolRegistryError
 from voice.conversation import VoiceConversationManager
 
 Reader = Callable[[str], str]
@@ -42,6 +44,7 @@ Commands:
   /computer     Display computer automation and permission status
   /permissions  Manage and audit ULTRON permissions
   /plan         Create, inspect, approve, pause, and cancel task plans
+  /tools        Inspect, enable/disable, and run registered tools
   /reset        Clear the current conversation
   /status       Show connection and model status
   /exit         Shut down ULTRON
@@ -126,6 +129,18 @@ Plan commands:
   /plan reject <id>      Reject a draft plan
   /plan pause <id>       Pause an active plan
   /plan cancel <id>      Cancel a plan
+"""
+
+TOOLS_HELP_TEXT = """\
+Tool commands:
+  /tools                        Show tool registry commands
+  /tools list                   List registered tools, risks, and health
+  /tools health                 Run health checks on registered tools
+  /tools enable <tool_id>       Enable a registered tool
+  /tools disable <tool_id>      Disable a registered tool
+  /tools approve <tool_id>      Approve a third-party plugin tool (requires confirmation)
+  /tools run <tool_id> [json]   Execute a tool under PermissionEngine
+  /tools history [limit]        Show recent tool execution records
 """
 
 _UNUSABLE_RESPONSE = "The language model returned an unusable response. Please try again."
@@ -234,6 +249,9 @@ class TerminalSession:
             return False
         if command == "/plan" or command.startswith("/plan "):
             self.handle_plan_command(text)
+            return False
+        if command == "/tools" or command.startswith("/tools "):
+            self.handle_tools_command(text)
             return False
         self.write("Unknown command. Type /help for available commands.")
         return False
@@ -527,14 +545,24 @@ class TerminalSession:
                     return
                 tokens = {}
                 perms = self._permission_engine()
+                tool_reg = getattr(self.orchestrator, "tool_registry", None)
                 for s in plan.steps:
                     if perms is not None and perms.requires_confirmation(s.action) and s.status.value in {"PENDING", "AWAITING_CONFIRMATION"}:
-                        if not self._confirm(f"Confirm sensitive step {s.step_id} {s.action.name}({s.target or ''})? (yes/no): "):
+                        eff_target = s.target
+                        if eff_target is None and s.tool_id and tool_reg is not None:
+                            reg_tool = tool_reg.get(s.tool_id)
+                            if reg_tool is not None:
+                                if reg_tool.target_param and s.params.get(reg_tool.target_param) is not None:
+                                    cand = str(s.params[reg_tool.target_param]).strip()
+                                    eff_target = cand or None
+                                if eff_target is None:
+                                    eff_target = reg_tool.default_target
+                        if not self._confirm(f"Confirm sensitive step {s.step_id} {s.action.name}({eff_target or ''})? (yes/no): "):
                             self.write(f"Confirmation declined for step '{s.step_id}'.")
                             return
                         tokens[s.step_id] = perms.create_confirmation(
                             s.action,
-                            target=s.target,
+                            target=eff_target,
                             request_id=f"{plan.plan_id}:{s.step_id}:{s.attempts + 1}",
                         )
                 updated = executor.execute_plan(plan.plan_id, approved=True, confirmation_tokens=tokens)
@@ -570,6 +598,158 @@ class TerminalSession:
             self.write(str(exc))
         except KeyError as exc:
             self.write(str(exc).strip("'\""))
+
+    def handle_tools_command(self, text: str) -> None:
+        """Handle ``/tools`` subcommands cleanly under PermissionEngine authority."""
+        parts = text.split(None, 2)
+        if len(parts) == 1:
+            self.write(TOOLS_HELP_TEXT.rstrip())
+            return
+
+        registry = getattr(self.orchestrator, "tool_registry", None)
+        if registry is None:
+            self.write("Tool registry is unavailable.")
+            return
+
+        sub = parts[1].lower()
+        arg = parts[2].strip() if len(parts) > 2 else ""
+
+        try:
+            if sub == "list":
+                tools = registry.list_tools(include_disabled=True)
+                if not tools:
+                    self.write("No tools registered.")
+                    return
+                for t in tools:
+                    state = (
+                        "plugin:unapproved"
+                        if (t["is_plugin"] and not t["approved"])
+                        else ("enabled" if t["enabled"] else "disabled")
+                    )
+                    health = "healthy" if (t["available"] and t["healthy"]) else "unavailable"
+                    self.write(
+                        f"- {t['tool_id']} | {t['action']} ({t['risk_level']}) | {state} | {health} | last={t['last_status']}"
+                    )
+                return
+
+            if sub == "health":
+                results = registry.check_health()
+                for tid, h in sorted(results.items()):
+                    self.write(f"- {tid}: available={h.available} healthy={h.healthy} ({h.reason})")
+                return
+
+            if sub == "enable":
+                if not arg:
+                    self.write("Usage: /tools enable <tool_id>")
+                    return
+                registry.enable_tool(arg, caller="terminal")
+                self.write(f"Enabled tool '{arg}'.")
+                return
+
+            if sub == "disable":
+                if not arg:
+                    self.write("Usage: /tools disable <tool_id>")
+                    return
+                registry.disable_tool(arg, caller="terminal")
+                self.write(f"Disabled tool '{arg}'.")
+                return
+
+            if sub == "approve":
+                if not arg:
+                    self.write("Usage: /tools approve <tool_id>")
+                    return
+                tool = registry.get(arg)
+                if tool is None:
+                    self.write(f"Tool '{arg}' is not registered.")
+                    return
+                if not self._confirm(
+                    f"Approve third-party plugin '{arg}' ({tool.action.name})? (yes/no): "
+                ):
+                    self.write(f"Plugin approval cancelled for '{arg}'.")
+                    return
+                registry.approve_plugin(arg, confirmed=True, caller="terminal")
+                self.write(f"Approved and enabled plugin '{arg}'.")
+                return
+
+            if sub == "run":
+                if not arg:
+                    self.write("Usage: /tools run <tool_id> [json_params]")
+                    return
+                run_parts = arg.split(None, 1)
+                tool_id = run_parts[0].strip()
+                params = {}
+                if len(run_parts) > 1 and run_parts[1].strip():
+                    try:
+                        parsed = json.loads(run_parts[1].strip())
+                        if not isinstance(parsed, dict):
+                            self.write("Tool parameters must be a JSON object.")
+                            return
+                        params = parsed
+                    except json.JSONDecodeError as exc:
+                        self.write(f"Invalid JSON parameters: {exc}")
+                        return
+
+                tool = registry.get(tool_id)
+                if tool is None:
+                    self.write(f"Tool '{tool_id}' is not registered.")
+                    return
+
+                req_id = f"tool_{uuid.uuid4().hex[:12]}"
+                token: Optional[str] = None
+                resolved_target = None
+                if tool.target_param and isinstance(params.get(tool.target_param), str):
+                    resolved_target = params[tool.target_param].strip() or None
+                if resolved_target is None:
+                    resolved_target = tool.default_target
+
+                perms = self._permission_engine()
+                if perms is not None and perms.requires_confirmation(tool.action):
+                    if not self._confirm(
+                        f"Confirm SENSITIVE tool '{tool_id}' ({tool.action.name}, target={resolved_target or 'none'})? (yes/no): "
+                    ):
+                        self.write(f"Tool '{tool_id}' execution cancelled.")
+                        return
+                    token = perms.create_confirmation(tool.action, target=resolved_target, request_id=req_id)
+
+                res = self.orchestrator.execute_tool(
+                    tool_id,
+                    params,
+                    target=resolved_target,
+                    confirmation_token=token,
+                    request_id=req_id,
+                )
+                self.write(
+                    f"[{res['tool_id']}] status={res['status']} verified={res['verified']} ({res['duration_ms']} ms)"
+                )
+                if res.get("error"):
+                    self.write(f"Error: {res['error']}")
+                elif res.get("data") is not None:
+                    self.write(json.dumps(res["data"], default=str))
+                return
+
+            if sub == "history":
+                limit = 20
+                if arg:
+                    try:
+                        limit = int(arg)
+                        if limit <= 0:
+                            raise ValueError
+                    except ValueError:
+                        self.write("Usage: /tools history [positive_limit]")
+                        return
+                records = registry.get_history(limit=limit)
+                if not records:
+                    self.write("No tool executions recorded.")
+                    return
+                for r in records:
+                    self.write(
+                        f"[{r['timestamp']}] {r['tool_id']} {r['action']} status={r['status']} verified={r['verified']} {r['summary']}"
+                    )
+                return
+
+            self.write("Unknown /tools command. Type /tools for available commands.")
+        except ToolRegistryError as exc:
+            self.write(str(exc))
 
     def handle_permissions_command(self, text: str) -> None:
         """Handle ``/permissions`` inspection, grants, revocations, and audit logs."""
@@ -1160,6 +1340,10 @@ class TerminalSession:
         close_analyzer = getattr(analyzer, "close", None)
         if callable(close_analyzer):
             close_analyzer()
+        browser = getattr(self.orchestrator, "browser", None)
+        close_browser = getattr(browser, "close", None)
+        if callable(close_browser):
+            close_browser()
         router = getattr(self.orchestrator, "provider_router", None)
         close_router = getattr(router, "close", None)
         if callable(close_router):

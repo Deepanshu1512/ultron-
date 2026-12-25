@@ -62,6 +62,9 @@ class Action(Enum):
     WRITE_WORKSPACE_FILES = auto()
     COPY_MOVE_FILES = auto()
     CAPTURE_CAMERA = auto()
+    WINDOW_CONTROL = auto()
+    CLIPBOARD_WRITE = auto()
+    BROWSER_AUTOMATION = auto()
 
     # SENSITIVE - require explicit grant AND fresh bound confirmation per execution
     OVERWRITE_FILE = auto()
@@ -74,6 +77,7 @@ class Action(Enum):
     ACCOUNT_CREATE = auto()
     EXTERNAL_AUTOMATION = auto()
     ANALYZE_IMAGE_CLOUD = auto()
+    CLIPBOARD_READ = auto()
 
 
 @dataclass(frozen=True)
@@ -147,6 +151,9 @@ class PermissionEngine:
         Action.WRITE_WORKSPACE_FILES,
         Action.COPY_MOVE_FILES,
         Action.CAPTURE_CAMERA,
+        Action.WINDOW_CONTROL,
+        Action.CLIPBOARD_WRITE,
+        Action.BROWSER_AUTOMATION,
     }
 
     _sensitive_actions = {
@@ -160,6 +167,7 @@ class PermissionEngine:
         Action.ACCOUNT_CREATE,
         Action.EXTERNAL_AUTOMATION,
         Action.ANALYZE_IMAGE_CLOUD,
+        Action.CLIPBOARD_READ,
     }
 
     _target_scoped_actions = {
@@ -172,6 +180,8 @@ class PermissionEngine:
         Action.SEND_EMAIL,
         Action.MAKE_CALL,
         Action.ACCOUNT_CREATE,
+        Action.WINDOW_CONTROL,
+        Action.BROWSER_AUTOMATION,
     }
 
     DEFAULT_TEMPORARY_SECONDS = 3600.0

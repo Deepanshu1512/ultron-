@@ -25,6 +25,7 @@ from core.permissions import Action, PermissionEngine, PermissionTier
 if TYPE_CHECKING:
     from automation.computer import ComputerAutomation
     from brain.router import ProviderRouter
+    from tools.registry import ToolRegistry
 
 _MULTI_STEP_SPLIT_RE = re.compile(
     r"\s+(?:and\s+then|then|after\s+that|followed\s+by)\s+|\s*;\s*",
@@ -86,6 +87,7 @@ class PlanStep:
     target: Optional[str] = None
     params: Dict[str, Any] = field(default_factory=dict)
     depends_on: Tuple[str, ...] = ()
+    tool_id: Optional[str] = None
     risk_tier: str = PermissionTier.CONTROLLED.value
     policy: StepPolicy = StepPolicy.NEEDS_GRANT
     max_retries: int = 1
@@ -103,6 +105,7 @@ class PlanStep:
             "step_id": self.step_id,
             "description": self.description,
             "action": self.action.name,
+            "tool_id": self.tool_id,
             "target": self.target,
             "params": dict(self.params),
             "depends_on": list(self.depends_on),
@@ -227,6 +230,7 @@ class TaskPlanner:
         permission_engine: PermissionEngine,
         computer: Optional[ComputerAutomation] = None,
         provider_router: Optional[ProviderRouter] = None,
+        tool_registry: Optional[ToolRegistry] = None,
         allowed_actions: Optional[Sequence[Action]] = None,
         max_steps: int = DEFAULT_MAX_STEPS,
         max_retries_per_step: int = DEFAULT_MAX_RETRIES,
@@ -235,13 +239,22 @@ class TaskPlanner:
         self._perms = permission_engine
         self._computer = computer
         self._router = provider_router
-        self._allowed_actions = (
-            set(allowed_actions)
-            if allowed_actions is not None
-            else set(computer.execution_engine.registered_actions)
-            if computer is not None
-            else set()
-        )
+        self._tool_registry = tool_registry
+        registry_actions: set[Action] = set()
+        if tool_registry is not None:
+            for item in tool_registry.list_tools(include_disabled=True):
+                if item.get("is_plugin") and not item.get("approved"):
+                    continue
+                try:
+                    registry_actions.add(Action[item["action"]])
+                except KeyError:
+                    continue
+        if allowed_actions is not None:
+            self._allowed_actions = set(allowed_actions)
+        elif computer is not None:
+            self._allowed_actions = set(computer.execution_engine.registered_actions) | registry_actions
+        else:
+            self._allowed_actions = registry_actions
         self._max_steps = max(1, int(max_steps))
         self._max_retries = max(0, int(max_retries_per_step))
         self._max_wall_time = float(max_wall_time_seconds)
@@ -345,9 +358,14 @@ class TaskPlanner:
         if self._router is None or not self._allowed_actions:
             return []
         allowed_names = sorted(a.name for a in self._allowed_actions)
+        tool_hint = ""
+        if self._tool_registry is not None:
+            enabled_tools = [t["tool_id"] for t in self._tool_registry.list_tools(include_disabled=False)]
+            if enabled_tools:
+                tool_hint = f" Enabled tool_ids (optional): {', '.join(enabled_tools)}."
         system = (
             "You are a bounded task planner for ULTRON. Return ONLY a JSON array of up to "
-            f"{step_cap} step objects. Allowed action names: {', '.join(allowed_names)}. "
+            f"{step_cap} step objects. Allowed action names: {', '.join(allowed_names)}.{tool_hint} "
             'Each object MUST have keys: "step_id", "description", "action", "target", "params", "depends_on". '
             "Never invent unsupported actions or shell commands."
         )
@@ -378,8 +396,16 @@ class TaskPlanner:
         if not desc:
             raise PlanValidationError(f"Step '{step_id}' is missing a description.")
 
+        raw_tool_id = data.get("tool_id")
+        tool_id = str(raw_tool_id).strip() if isinstance(raw_tool_id, str) and raw_tool_id.strip() else None
+
         raw_action = data.get("action")
-        if isinstance(raw_action, Action):
+        if raw_action is None and tool_id is not None and self._tool_registry is not None:
+            reg_tool = self._tool_registry.get(tool_id)
+            if reg_tool is None:
+                raise PlanValidationError(f"Unsupported tool_id '{tool_id}' in step '{step_id}'.")
+            action = reg_tool.action
+        elif isinstance(raw_action, Action):
             action = raw_action
         elif isinstance(raw_action, str):
             try:
@@ -420,6 +446,7 @@ class TaskPlanner:
                 target=target,
                 params=dict(params),
                 depends_on=deps,
+                tool_id=tool_id,
                 max_retries=max_retries,
                 timeout_seconds=timeout,
             )
@@ -434,6 +461,7 @@ class TaskPlanner:
                 target=step.target,
                 params=dict(step.params),
                 depends_on=tuple(step.depends_on),
+                tool_id=step.tool_id,
                 max_retries=min(max(0, int(step.max_retries)), self._max_retries),
                 timeout_seconds=min(max(0.1, float(step.timeout_seconds)), 60.0),
                 status=step.status,
@@ -447,6 +475,30 @@ class TaskPlanner:
         )
 
     def _annotate_policy(self, step: PlanStep) -> PlanStep:
+        if step.tool_id is not None and self._tool_registry is not None:
+            tool = self._tool_registry.get(step.tool_id)
+            if tool is None:
+                raise PlanValidationError(f"Tool '{step.tool_id}' is not registered.")
+            if tool.is_plugin and not tool.approved:
+                raise PlanValidationError(f"Plugin tool '{step.tool_id}' is not approved.")
+            if not tool.enabled:
+                raise PlanValidationError(f"Tool '{step.tool_id}' is disabled.")
+            if step.action != tool.action:
+                raise PlanValidationError(
+                    f"Step '{step.step_id}' action '{step.action.name}' does not match tool '{tool.tool_id}' permission '{tool.action.name}'."
+                )
+            try:
+                step.params = tool.input_schema.validate(step.params)
+            except Exception as exc:
+                raise PlanValidationError(f"Invalid params for tool '{tool.tool_id}': {exc}") from exc
+            if step.target is None:
+                if tool.target_param and step.params.get(tool.target_param) is not None:
+                    raw_t = str(step.params[tool.target_param]).strip()
+                    if raw_t:
+                        step.target = raw_t
+                elif tool.default_target:
+                    step.target = tool.default_target
+
         tier = self._perms.tier_for(step.action)
         if tier == PermissionTier.INTERNAL:
             raise PlanValidationError(f"Internal action '{step.action.name}' is not allowed inside plans.")

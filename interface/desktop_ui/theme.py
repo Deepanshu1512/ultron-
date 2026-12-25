@@ -284,6 +284,32 @@ def build_stylesheet() -> str:
         min-height: 24px;
         border-radius: 4px;
     }}
+
+    QTabWidget::pane {{
+        border: 1px solid {p["border_subtle"]};
+        border-radius: 8px;
+        background-color: {p["bg_surface"]};
+        padding: 6px;
+    }}
+
+    QTabBar::tab {{
+        background-color: {p["bg_card"]};
+        color: {p["text_secondary"]};
+        border: 1px solid {p["border_subtle"]};
+        border-bottom: none;
+        border-top-left-radius: 6px;
+        border-top-right-radius: 6px;
+        padding: 7px 16px;
+        margin-right: 4px;
+        font-weight: 500;
+    }}
+
+    QTabBar::tab:selected {{
+        background-color: {p["accent_dim"]};
+        color: {p["accent"]};
+        border-color: {p["accent_hover"]};
+        font-weight: 600;
+    }}
     """
 
 

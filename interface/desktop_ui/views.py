@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import html
+import json
+import uuid
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from PySide6.QtCore import Qt, Signal
@@ -25,6 +27,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpinBox,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
@@ -1795,10 +1798,10 @@ class PermissionsPage(BaseSectionPage):
 
 
 # ======================================================================
-# H. MISSION CONTROL (Phase 4 — Autonomous Task Planning)
+# H. MISSION CONTROL (Phase 4 Plans + Phase 7 Tool Registry)
 # ======================================================================
 class MissionPage(BaseSectionPage):
-    """Interactive Mission Control for bounded, permission-checked execution plans."""
+    """Interactive Mission Control for bounded plans and the centralized Tool Registry."""
 
     def __init__(
         self,
@@ -1808,7 +1811,7 @@ class MissionPage(BaseSectionPage):
     ) -> None:
         super().__init__(
             "Mission Control",
-            "Draft, inspect, approve, pause, or cancel bounded multi-step plans enforced by PermissionEngine.",
+            "Draft & execute bounded plans and inspect/control registered desktop tools under PermissionEngine.",
             backend,
             workers,
             parent,
@@ -1817,12 +1820,26 @@ class MissionPage(BaseSectionPage):
         self._selected_plan_id: Optional[str] = None
         self._executing = False
 
-        self.refresh_btn = QPushButton("Refresh Plans")
+        self._tools_cache: Dict[str, Dict[str, Any]] = {}
+        self._selected_tool_id: Optional[str] = None
+        self._running_tool = False
+
+        self.refresh_btn = QPushButton("Refresh All")
         self.refresh_btn.clicked.connect(self.refresh)
-        self.header_actions.addWidget(StatusBadge("Phase 4 · Bounded Plans", tone="accent"))
+        self.header_actions.addWidget(StatusBadge("Phase 4–7 · Plans & Tool Registry", tone="accent"))
         self.header_actions.addWidget(self.refresh_btn)
 
-        # Plan Composer Card
+        self.tabs = QTabWidget()
+        self.body_layout.addWidget(self.tabs)
+
+        # --------------------------------------------------------------
+        # Tab 1: Bounded Execution Plans (Phase 4)
+        # --------------------------------------------------------------
+        plans_tab = QWidget()
+        plans_layout = QVBoxLayout(plans_tab)
+        plans_layout.setContentsMargins(6, 10, 6, 6)
+        plans_layout.setSpacing(12)
+
         composer_card = SectionCard(
             "Create Execution Plan",
             "Drafts a bounded DAG plan (max 8 steps). Nothing executes until you explicitly approve it.",
@@ -1843,9 +1860,8 @@ class MissionPage(BaseSectionPage):
         self.status_label.setObjectName("MutedText")
         self.status_label.setWordWrap(True)
         composer_card.body_layout.addWidget(self.status_label)
-        self.body_layout.addWidget(composer_card)
+        plans_layout.addWidget(composer_card)
 
-        # Plans List Card
         plans_card = SectionCard("Active & Historical Plans")
         self.plans_table = _make_readonly_table(["Plan ID", "Status", "Progress", "Goal", "Updated"])
         self.plans_table.setMinimumHeight(120)
@@ -1872,16 +1888,91 @@ class MissionPage(BaseSectionPage):
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         plans_card.body_layout.addWidget(self.progress_bar)
-        self.body_layout.addWidget(plans_card)
+        plans_layout.addWidget(plans_card)
 
-        # Step Details Card
         steps_card = SectionCard("Plan Steps & Verification Results")
         self.steps_table = _make_readonly_table(
             ["Step", "Action", "Target", "Depends On", "Tier", "Policy", "Attempts", "Status", "Result / Error"]
         )
         self.steps_table.setMinimumHeight(160)
         steps_card.body_layout.addWidget(self.steps_table)
-        self.body_layout.addWidget(steps_card)
+        plans_layout.addWidget(steps_card)
+        self.tabs.addTab(plans_tab, "Execution Plans")
+
+        # --------------------------------------------------------------
+        # Tab 2: Centralized Tool Registry (Phase 7)
+        # --------------------------------------------------------------
+        tools_tab = QWidget()
+        tools_layout = QVBoxLayout(tools_tab)
+        tools_layout.setContentsMargins(6, 10, 6, 6)
+        tools_layout.setSpacing(12)
+
+        reg_card = SectionCard(
+            "Registered Tools & Plugins",
+            "Intelligence ULTRON ki, authority user ki. LLMs cannot register tools or bypass PermissionEngine.",
+        )
+        self.tools_table = _make_readonly_table(
+            ["Tool ID", "Name", "Permission", "Risk", "Health", "State", "Last Status", "Description"]
+        )
+        self.tools_table.setMinimumHeight(180)
+        self.tools_table.itemSelectionChanged.connect(self._on_tool_selected)
+        reg_card.body_layout.addWidget(self.tools_table)
+
+        tctrl_row = QHBoxLayout()
+        tctrl_row.setSpacing(8)
+        self.btn_tool_health = QPushButton("Run Health Checks")
+        self.btn_tool_health.clicked.connect(self.check_tools_health)
+        self.btn_tool_toggle = QPushButton("Enable / Disable")
+        self.btn_tool_toggle.clicked.connect(self.toggle_selected_tool)
+        self.btn_plugin_approve = QPushButton("Approve Plugin")
+        self.btn_plugin_approve.clicked.connect(self.approve_selected_plugin)
+        self.btn_plugin_approve.setEnabled(False)
+        for btn in (self.btn_tool_health, self.btn_tool_toggle, self.btn_plugin_approve):
+            tctrl_row.addWidget(btn)
+        tctrl_row.addStretch(1)
+        reg_card.body_layout.addLayout(tctrl_row)
+
+        self.tool_detail_label = QLabel("Select a tool to inspect schema, health, or run it under PermissionEngine.")
+        self.tool_detail_label.setObjectName("MutedText")
+        self.tool_detail_label.setWordWrap(True)
+        reg_card.body_layout.addWidget(self.tool_detail_label)
+        tools_layout.addWidget(reg_card)
+
+        run_card = SectionCard(
+            "Execute Selected Tool",
+            "Sensitive tools always require explicit confirmation; untrusted tool outputs are isolated.",
+        )
+        run_row = QHBoxLayout()
+        run_row.setSpacing(8)
+        self.tool_params_box = QLineEdit()
+        self.tool_params_box.setPlaceholderText('Optional JSON parameters (e.g., {"scope": "all"})')
+        self.tool_target_box = QLineEdit()
+        self.tool_target_box.setPlaceholderText("Optional target override")
+        self.tool_target_box.setMaximumWidth(220)
+        self.btn_run_tool = QPushButton("Run Tool")
+        self.btn_run_tool.setObjectName("PrimaryButton")
+        self.btn_run_tool.clicked.connect(self.run_selected_tool)
+        run_row.addWidget(self.tool_params_box, 1)
+        run_row.addWidget(self.tool_target_box)
+        run_row.addWidget(self.btn_run_tool)
+        run_card.body_layout.addLayout(run_row)
+
+        self.tool_output_box = QTextEdit()
+        self.tool_output_box.setReadOnly(True)
+        self.tool_output_box.setMinimumHeight(110)
+        self.tool_output_box.setPlainText("Select a tool above and click Run Tool to inspect normalized output.")
+        run_card.body_layout.addWidget(self.tool_output_box)
+        tools_layout.addWidget(run_card)
+
+        history_card = SectionCard("Tool Execution History")
+        self.tool_history_table = _make_readonly_table(
+            ["Exec ID", "Tool ID", "Action", "Target", "Status", "Verified", "ms", "Summary", "Timestamp"]
+        )
+        self.tool_history_table.setMinimumHeight(130)
+        history_card.body_layout.addWidget(self.tool_history_table)
+        tools_layout.addWidget(history_card)
+
+        self.tabs.addTab(tools_tab, "Tool Registry")
 
     def refresh(self) -> None:
         plans = self.backend.list_plans()
@@ -1907,6 +1998,201 @@ class MissionPage(BaseSectionPage):
             self._selected_plan_id = None
             self.progress_bar.setValue(0)
             _fill_table(self.steps_table, [], empty_text="Select or create a plan to inspect its steps.")
+
+        self.refresh_tools()
+
+    def refresh_tools(self) -> None:
+        tools = self.backend.list_registered_tools()
+        self._tools_cache = {t["tool_id"]: t for t in tools}
+        t_rows = []
+        for t in tools:
+            health_str = "Healthy" if (t["available"] and t["healthy"]) else ("Unavailable" if not t["available"] else "Unhealthy")
+            if t["is_plugin"] and not t["approved"]:
+                state_str = "Plugin (Unapproved)"
+            elif t["enabled"]:
+                state_str = "Enabled"
+            else:
+                state_str = "Disabled"
+            t_rows.append(
+                (
+                    t["tool_id"],
+                    t["name"],
+                    t["action"],
+                    t["risk_level"],
+                    health_str,
+                    state_str,
+                    t["last_status"],
+                    t["description"],
+                )
+            )
+        _fill_table(self.tools_table, t_rows, empty_text="No registered tools found.")
+
+        history = self.backend.get_tool_history(limit=30)
+        h_rows = [
+            (
+                h["execution_id"],
+                h["tool_id"],
+                h["action"],
+                h["target"] or "—",
+                h["status"],
+                "yes" if h["verified"] else "no",
+                f"{float(h['duration_ms']):.1f}",
+                h["summary"],
+                str(h.get("timestamp", ""))[:19],
+            )
+            for h in history
+        ]
+        _fill_table(self.tool_history_table, h_rows, empty_text="No tool executions recorded yet.")
+
+        if self._selected_tool_id and self._selected_tool_id in self._tools_cache:
+            self._render_tool_detail(self._tools_cache[self._selected_tool_id])
+        elif tools:
+            self._selected_tool_id = tools[0]["tool_id"]
+            self.tools_table.selectRow(0)
+            self._render_tool_detail(tools[0])
+
+    def _on_tool_selected(self) -> None:
+        row = self.tools_table.currentRow()
+        if row < 0:
+            return
+        item = self.tools_table.item(row, 0)
+        if item is None:
+            return
+        tid = item.text().strip()
+        tool = self._tools_cache.get(tid)
+        if tool is not None:
+            self._selected_tool_id = tid
+            self._render_tool_detail(tool)
+
+    def _render_tool_detail(self, tool: Dict[str, Any]) -> None:
+        is_unapproved_plugin = bool(tool.get("is_plugin") and not tool.get("approved"))
+        self.btn_plugin_approve.setEnabled(is_unapproved_plugin)
+        self.btn_tool_toggle.setText("Disable" if tool.get("enabled") else "Enable")
+        confirm_note = " | Confirmation: REQUIRED" if tool.get("requires_confirmation") else ""
+        untrusted_note = " | Output: Untrusted Data" if tool.get("untrusted_output") else ""
+        self.tool_detail_label.setText(
+            f"[{tool['tool_id']}] {tool['name']} — Risk: {tool['risk_level']} ({tool['action']})"
+            f"{confirm_note}{untrusted_note} | Health: {tool.get('health_reason', 'OK')}"
+        )
+
+    def check_tools_health(self) -> None:
+        self.backend.check_tools_health()
+        self.refresh_tools()
+
+    def toggle_selected_tool(self) -> None:
+        tid = self._selected_tool_id
+        if not tid or tid not in self._tools_cache:
+            return
+        tool = self._tools_cache[tid]
+        try:
+            self.backend.set_tool_enabled(tid, not bool(tool.get("enabled")))
+            self.refresh_tools()
+        except Exception as exc:
+            self.tool_output_box.setPlainText(f"Unable to toggle tool '{tid}': {exc}")
+
+    def approve_selected_plugin(self) -> None:
+        tid = self._selected_tool_id
+        if not tid or tid not in self._tools_cache:
+            return
+        tool = self._tools_cache[tid]
+        reply = QMessageBox.question(
+            self,
+            "Approve Third-Party Plugin",
+            f"Approve third-party plugin '{tid}' ({tool.get('name')})?\n"
+            f"Permission: {tool.get('action')} ({tool.get('risk_level')})\n\n"
+            "Plugins stay disabled unless explicitly approved. PermissionEngine still enforces grants.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            self.tool_output_box.setPlainText(f"Plugin approval declined for '{tid}'.")
+            return
+        self.backend.approve_plugin_tool(tid, confirmed=True)
+        self.refresh_tools()
+
+    def run_selected_tool(self) -> None:
+        tid = self._selected_tool_id
+        if not tid or tid not in self._tools_cache or self._running_tool:
+            return
+        tool = self._tools_cache[tid]
+        raw_json = self.tool_params_box.text().strip()
+        params: Dict[str, Any] = {}
+        if raw_json:
+            try:
+                parsed = json.loads(raw_json)
+                if not isinstance(parsed, dict):
+                    raise ValueError("JSON params must be an object.")
+                params = parsed
+            except Exception as exc:
+                self.tool_output_box.setPlainText(f"Parameter JSON error: {exc}")
+                return
+
+        target_override = self.tool_target_box.text().strip() or None
+        eff_target = target_override
+        if eff_target is None:
+            target_param = tool.get("target_param")
+            if isinstance(target_param, str) and target_param in params and params[target_param] is not None:
+                cand = str(params[target_param]).strip()
+                if cand:
+                    eff_target = cand
+        if eff_target is None:
+            default_target = tool.get("default_target")
+            if isinstance(default_target, str) and default_target.strip():
+                eff_target = default_target.strip()
+        req_id = f"tool_{uuid.uuid4().hex[:12]}"
+        confirmation_token: Optional[str] = None
+        if tool.get("requires_confirmation"):
+            reply = QMessageBox.question(
+                self,
+                "Confirm Sensitive Tool Execution",
+                f"Execute SENSITIVE tool '{tid}' ({tool.get('action')})?\n"
+                f"Target: {eff_target or '(none)'}\n\n"
+                "Authorize this sensitive action once?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                self.tool_output_box.setPlainText(f"Confirmation declined for '{tid}'.")
+                return
+            confirmation_token = self.backend.issue_tool_confirmation(
+                tid,
+                target=eff_target,
+                request_id=req_id,
+            )
+
+        self._running_tool = True
+        self.btn_run_tool.setEnabled(False)
+        self.tool_output_box.setPlainText(f"Running '{tid}'...")
+        self.workers.submit(
+            self.backend.execute_registered_tool,
+            tid,
+            params=params,
+            target=target_override,
+            confirmation_token=confirmation_token,
+            request_id=req_id,
+            on_success=self._on_tool_executed,
+            on_error=lambda err: self.tool_output_box.setPlainText(f"Tool execution failed: {err}"),
+            on_done=self._on_tool_done,
+        )
+
+    def _on_tool_executed(self, result: Dict[str, Any]) -> None:
+        lines = [
+            f"Tool: {result.get('tool_id')} | Status: {result.get('status')} | Verified: {result.get('verified')} | Duration: {result.get('duration_ms')} ms",
+            f"Action: {result.get('action')} ({result.get('risk_level')}) | Target: {result.get('target') or '—'}",
+        ]
+        if result.get("untrusted_data"):
+            lines.append("Notice: Returned text/data is marked UNTRUSTED_DATA (isolated from prompt instructions).")
+        if result.get("error"):
+            lines.append(f"Error: {result.get('error')}")
+        if result.get("data") is not None:
+            lines.append("")
+            lines.append(json.dumps(result["data"], indent=2, default=str))
+        self.tool_output_box.setPlainText("\n".join(lines))
+        self.refresh_tools()
+
+    def _on_tool_done(self) -> None:
+        self._running_tool = False
+        self.btn_run_tool.setEnabled(True)
 
     def create_plan(self) -> None:
         goal = self.goal_box.text().strip()

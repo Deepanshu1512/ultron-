@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import math
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional
@@ -10,6 +11,7 @@ from typing import Any, Callable, Dict, Optional
 from core.events import EventKind, RuntimeEventBus, RuntimePhase
 from core.logger import logger
 from core.permissions import Action, PermissionEngine
+from core.redaction import redact_text
 
 ActionHandler = Callable[..., Any]
 
@@ -77,6 +79,7 @@ class ExecutionEngine:
         request_id: Optional[str] = None,
         confirmed: bool = False,
         timeout: Optional[float] = None,
+        handler_override: Optional[ActionHandler] = None,
         **params: Any,
     ) -> Dict[str, Any]:
         """Execute *action* if authorized and return a structured result payload."""
@@ -111,7 +114,7 @@ class ExecutionEngine:
                 "verified": False,
             }
 
-        handler = self._handlers.get(action)
+        handler = handler_override if handler_override is not None else self._handlers.get(action)
         if handler is None:
             reason = f"No execution handler registered for {action.name}."
             self._perm.record_execution_outcome(
@@ -136,13 +139,13 @@ class ExecutionEngine:
             }
 
         effective_timeout = self._default_timeout if timeout is None else float(timeout)
-        if effective_timeout <= 0:
+        if not math.isfinite(effective_timeout) or effective_timeout <= 0:
             self._perm.record_execution_outcome(
                 action,
                 target=target,
                 grant_type=grant_type,
                 outcome="failed",
-                reason="Timeout must be positive.",
+                reason="Timeout must be a positive finite number.",
             )
             return {
                 "action_id": action_id,
@@ -153,7 +156,7 @@ class ExecutionEngine:
                 "grant_type": grant_type.value if grant_type is not None else None,
                 "timestamp": timestamp,
                 "result": None,
-                "error": "Timeout must be positive.",
+                "error": "Timeout must be a positive finite number.",
                 "verified": False,
             }
 
@@ -192,7 +195,7 @@ class ExecutionEngine:
             }
         except Exception as exc:
             logger.error("Action {} failed: {}", action.name, type(exc).__name__)
-            error_msg = str(exc) or f"Action {action.name} failed."
+            error_msg = redact_text(str(exc)) if str(exc) else f"Action {action.name} failed."
             self._perm.record_execution_outcome(
                 action,
                 target=target,
